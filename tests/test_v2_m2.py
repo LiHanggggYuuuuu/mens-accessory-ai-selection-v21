@@ -63,14 +63,16 @@ class M2Base(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def plan(self, batch_id, cfg=None, categories=None):
+    def plan(self, batch_id, cfg=None, categories=None, sources=None):
         return vb.plan_batch(batch_id, store=self.store, cfg=cfg or _cfg(),
                              reg=self.reg, categories=categories,
-                             sources=load_sources(), batches_root=self.batches_root)
+                             sources=sources or load_sources(),
+                             batches_root=self.batches_root)
 
-    def collect(self, batch_id, cfg=None, **kw):
+    def collect(self, batch_id, cfg=None, sources=None, **kw):
         return vb.collect(batch_id, store=self.store, cfg=cfg or _cfg(), reg=self.reg,
-                          fixture_dir=self.fixture_dir, sources=load_sources(),
+                          fixture_dir=self.fixture_dir,
+                          sources=sources or load_sources(),
                           time_limit_seconds=120, batches_root=self.batches_root, **kw)
 
 
@@ -439,26 +441,49 @@ class TestLiveShapeRegression(M2Base):
         self.assertTrue(all(not o["product_key"] for o in offs),
                         "货源条目无单品身份，不得生成 product_key")
 
-    def test_计划分流_货源源不进商品发现(self):
-        """yiwugo 只进 SOURCING 轮；商品发现轮不得混入货源源。"""
-        plan = pl.build_plan("SPLIT001", self.reg, load_sources(), _cfg(),
-                             categories=["耳夹"])
+    def test_计划分流_纯货源源不进商品发现_商品级来源双角色(self):
+        """不变量：**不具备 product_discovery 的来源**不得进发现轮。
+
+        V2.1 起义乌购已商品级改造（2026-10-19 实测有单品身份/分页/主图），
+        因此用「把该能力关掉的副本」验证不变量，而不是依赖义乌购的旧状态。
+        """
+        from dataclasses import replace
+        sourcing_only = [replace(s, capabilities={**s.capabilities, "product_discovery": False})
+                         for s in load_sources()]
+        plan = pl.build_plan("SPLIT001", self.reg, sourcing_only, _cfg(), categories=["耳夹"])
         ids = {(t["source_id"], t["round"]) for t in plan.tasks}
         self.assertFalse(any(s == "yiwugo" and r != "SOURCING" for s, r in ids),
-                         "货源源不得出现在商品发现轮（实测会稳定产出 0 候选）")
+                         "无商品发现能力时不得出现在发现轮")
         self.assertTrue(any(s == "yiwugo" and r == "SOURCING" for s, r in ids),
-                        "货源源应进 SOURCING 轮供利润维参考价")
+                        "货源能力仍应进 SOURCING 轮供利润维参考价")
         self.assertEqual(plan.meta.get("sourcing_sources"), ["yiwugo"])
 
+        # 真实注册表：义乌购具备商品发现能力，进发现轮；
+        # 同一 (来源,小类,查询,页码) 会与 BASE 撞主键，故不再单排 SOURCING。
+        plan2 = pl.build_plan("SPLIT002", self.reg, load_sources(), _cfg(), categories=["耳夹"])
+        ids2 = {(t["source_id"], t["round"]) for t in plan2.tasks}
+        self.assertTrue(any(s == "yiwugo" and r in ("BASE", "GAP", "EXPLORE") for s, r in ids2),
+                        "商品级来源应进发现轮")
+        self.assertFalse(any(s == "yiwugo" and r == "SOURCING" for s, r in ids2),
+                         "商品级来源不重复排货源任务（会与 BASE 撞主键被去重）")
+
     def test_货源任务采集走报价管道不进候选(self):
-        """SOURCING 任务的响应不得变成候选商品，也不得误报 NO_IDENTITY。"""
-        self.plan("SRCPIPE", categories=["耳夹"])
+        """SOURCING 任务的响应不得变成候选商品，也不得误报 NO_IDENTITY。
+
+        用「关闭商品发现能力」的来源副本，保留纯货源轮管道的行为断言。
+        """
+        from dataclasses import replace
+        sourcing_only = [replace(s, capabilities={**s.capabilities, "product_discovery": False})
+                         for s in load_sources()]
+        self.plan("SRCPIPE", categories=["耳夹"], sources=sourcing_only)
         write_fixture(self.fixture_dir, "yiwugo", "耳夹", 1, self.YIWUGO_SOURCING)
-        res = self.collect("SRCPIPE", max_requests=12)
+        res = self.collect("SRCPIPE", max_requests=12, sources=sourcing_only)
         self.assertGreaterEqual(res["counts"].get("sourcing_offers", 0), 2,
                                 "货源报价必须落库")
         tasks = self.store.list_tasks("SRCPIPE")
-        src = [t for t in tasks if t["source_id"] == "yiwugo"]
+        # 商品级改造后义乌购同时有发现任务；这里只断言**货源任务**走报价管道
+        src = [t for t in tasks if t["source_id"] == "yiwugo"
+               and t.get("round_name") == "SOURCING"]
         self.assertEqual(len(src), 1)
         self.assertEqual(src[0]["status"], "SUCCEEDED")
         self.assertNotEqual(src[0]["stop_reason"], "NO_IDENTITY_IN_RESPONSE",

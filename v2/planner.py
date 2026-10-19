@@ -79,7 +79,14 @@ def eligible_sources(sources: list, platform: str | None = None) -> list:
 
 
 def sourcing_sources(sources: list) -> list:
-    """提供货源报价的来源（用于利润维品类参考，不参与商品发现）。"""
+    """提供货源报价的来源（用于利润维品类参考，不参与商品发现）。
+
+    V2.1（2026-10-19）：义乌购商品级改造后具备 product_discovery，因此不再排
+    SOURCING 任务——同一 (来源, 小类, 查询, 页码) 会与 BASE 任务撞主键被去重，
+    硬排只会得到 0 条货源任务。其商品记录本身携带报价/起订量，利润维应改读
+    商品级 offer（P1 待办：`offers_from_source_items` 对带单品身份的条目升级为
+    PRODUCT_GRADE）。纯货源源（无 product_discovery）行为不变。
+    """
     out = []
     for s in sources:
         if not s.enabled or ROLE_SOURCING not in s.roles:
@@ -87,7 +94,7 @@ def sourcing_sources(sources: list) -> list:
         if not s.capabilities.get("sourcing_quote"):
             continue
         if s.capabilities.get("product_discovery"):
-            continue    # 能在商品发现里出场的来源不必重复排货源任务
+            continue
         out.append(s)
     return out
 
@@ -217,9 +224,8 @@ def build_plan(batch_id: str, reg: Registry, sources: list, cfg: dict,
                 t["subcategory_id"] = ""      # 探索任务不绑定既定小类
 
     # ---- 第 4 轮：货源报价（只喂利润维的品类参考价，不产出候选商品）----
-    # 只做货源的来源（义乌购）不能混进商品发现轮：实测其响应只有
-    # {category, sourcing_cost, source_shop, offer_url}，没有单品身份，
-    # 排进 BASE/GAP 会稳定产出 0 候选、把「查到了但没有」误读成「没有货」。
+    # 不具备商品发现能力的来源（如未改造的货源源）只在此轮出现；
+    # 义乌购商品级改造后同时进入发现轮，货源任务保留 1 次/小类作为参考价输入。
     src_sourcing = sourcing_sources(sources)
     for s in src_sourcing:
         for sub_id in enabled_ids:

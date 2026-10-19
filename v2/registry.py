@@ -183,22 +183,21 @@ SOURCE_DEFS = [
         "roles": [ROLE_SOURCING, ROLE_SEARCH],
         "supported_platforms": ["yiwugo"],
         "credential_env_names": [],
-        # product_discovery=False：实测（2026-10-11 真实响应，见
-        # docs/v2/evidence/LIVE_T34_attempt1_raw/yiwugo/）义乌购返回的是
-        # {category, sourcing_cost, source_shop, offer_url} —— 只有货源报价，没有单品身份。
-        # 它仍保留 keyword_search=True（确实能按关键词搜货源），但**不参与商品发现**，
-        # 只作为 ROLE_SOURCING 供利润维的品类参考报价（PRD FR-04 §8.3）。
-        "capabilities": _caps(keyword_search=True, pagination=True, images=True,
-                              sourcing_quote=True, product_discovery=False),
-        "rate_limit": "未声明（建议尊重 robots）",
+        # V2.1（2026-10-19）：商品级改造后具备商品发现能力——站内关键词搜索返回
+        # 单品 id/标题/主图/报价区间/起订量/店铺，分页真实（cpage）。
+        # sales_metric 仍为 False：sellCounts 的时间窗未知，不得当销量用。
+        "capabilities": _caps(keyword_search=True, pagination=True, images=True, detail=True,
+                              sku=True, sourcing_quote=True, product_discovery=True),
+        "rate_limit": "未声明（建议 >=3s/请求，尊重 robots）",
         "timeout_seconds": 30,
-        "authorization_notes": ("需校验访问方式、响应、货币单位、图片与链接；体检通过后启用。"
-                               "实测：仅返回货源报价（CATEGORY_REFERENCE 级），不产出候选商品"),
-        "implementation_status": "PARTIAL",
+        "authorization_notes": ("免鉴权；搜索接口需 csrf 头（cookie csrfToken），"
+                               "单页上限 60 条。可售状态须查详情接口，搜索摘要不算证据"),
+        "implementation_status": "IMPLEMENTED",
         "auth_status": "LOCAL_OK",
-        "live_verified": False,
-        "auth_note": "免鉴权可访问，但只返回品类参考报价；不具备商品发现能力",
-        "adapter_version": "v2.0",
+        "live_verified": True,
+        "auth_note": ("2026-10-19 实测：关键词搜索 60 条/页、第 2 页与第 1 页无重叠；"
+                      "详情接口返回 SKU 价格/库存/规格与 sellflag/canshow 字段"),
+        "adapter_version": "v2.1",
         "live_probe": {"kind": "http", "url": "https://www.yiwugo.com/", "method": "GET"},
     },
     {

@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from . import identity
 from .categories import (Registry, STATUS_QUERY_TARGET, STATUS_UNCLASSIFIED,
                          resolve_category)
-from .errors import (AUTH_REQUIRED, EMPTY, INVALID_RESPONSE, NETWORK_ERROR, OK,
+from .errors import (ACCESS_BLOCKED, AUTH_REQUIRED, EMPTY, INVALID_RESPONSE, NETWORK_ERROR, OK,
                      UNSUPPORTED, SourceResult)
 from .normalize import now_iso, parse_money, parse_sales
 
@@ -305,7 +305,30 @@ class Alibaba1688Adapter(Adapter):
                                 degraded=res.degraded) if res.is_ok else res
 
 
+def _probe_yiwugo_search() -> SourceResult:
+    """义乌购在线探针：发 1 次真实关键词搜索，验证结构而非只看首页 200。"""
+    from . import yiwugo
+    try:
+        res = yiwugo.search(yiwugo.new_session(), "戒指", pages=1, page_size=1, interval=0)
+    except yiwugo.YiwugoError as exc:
+        code = {yiwugo.ERR_BLOCKED: ACCESS_BLOCKED,
+                yiwugo.ERR_NETWORK: NETWORK_ERROR}.get(exc.code, INVALID_RESPONSE)
+        return SourceResult(code, message=exc.message, http_status=exc.http_status)
+    if not res["items"]:
+        return SourceResult(EMPTY, message="搜索接口可用但未返回商品")
+    it = res["items"][0]
+    return SourceResult(OK, message=(f"商品级搜索 OK：{it.get('product_id')} "
+                                     f"{str(it.get('title'))[:20]} 图片={bool(it.get('image_url'))}"))
+
+
 class YiwugoAdapter(Adapter):
+    """义乌购商品级来源（V2.1，2026-10-19 在线实测）。
+
+    走站内关键词搜索：支持真实分页（cpage）、单品身份（商品 id）、主图、报价区间、
+    起订量与店铺。**销量计数时间窗未知**，因此 sales_metric 仍为 False；
+    可售状态由详情接口的 sellflag/canshow/stock 判定，本适配器只做搜索。
+    """
+
     def __init__(self, **kw):
         super().__init__(source_id="yiwugo", platform="yiwugo", **kw)
         self.credential_env_names = ()
@@ -314,11 +337,42 @@ class YiwugoAdapter(Adapter):
         script = os.path.join(BASE_DIR, "skills", "pricing-analyzer", "scripts", "source_yiwugo.py")
         with tempfile.TemporaryDirectory() as td:
             out = os.path.join(td, "out.json")
-            cmd = [sys.executable, script, "--category", query, "--limit", str(page_size),
-                   "--output", out]
+            # page 必须传给脚本：旧实现外层分页无效，多次调用会重复抓第 1 页
+            cmd = [sys.executable, script, "--mode", "products", "--keyword", query,
+                   "--page", str(max(1, int(page or 1))), "--pages", "1",
+                   "--page-size", str(max(1, int(page_size or 20))),
+                   "--sort", str(sort or "0"), "--interval", "0", "--output", out]
             res = _run_to_file(cmd, self.timeout, out)
-            return SourceResult(res.code, items=res.items, message=res.message or "义乌购货源",
-                                degraded=res.degraded) if res.is_ok else res
+            if not res.is_ok:
+                return res
+            items = []
+            for it in res.items:
+                if not isinstance(it, dict):
+                    continue
+                it = dict(it)
+                if it.get("price") is not None:
+                    it["price"] = str(it["price"])
+                # 统一字段别名，交给 items_to_observations 按真实字段解析
+                it.setdefault("product_id", it.get("product_id"))
+                it.setdefault("image_url", it.get("image_url"))
+                items.append(it)
+            return SourceResult(OK, items=items, message=res.message or "义乌购商品级搜索",
+                                degraded=["销量时间窗未知"])
+
+    def detail(self, product_id: str) -> SourceResult:
+        """商品详情：SKU 价格/库存、规格属性、可售字段（不发子进程，直接复用 v2.yiwugo）。"""
+        from . import yiwugo
+        try:
+            rec = yiwugo.detail(yiwugo.new_session(), product_id)
+        except yiwugo.YiwugoError as exc:
+            code = {yiwugo.ERR_BLOCKED: ACCESS_BLOCKED,
+                    yiwugo.ERR_NETWORK: NETWORK_ERROR}.get(exc.code, INVALID_RESPONSE)
+            return SourceResult(code, message=exc.message, http_status=exc.http_status)
+        return SourceResult(OK, items=[rec], message="义乌购详情",
+                            degraded=["销量时间窗未知"])
+
+    def probe(self) -> SourceResult:
+        return _probe_yiwugo_search()
 
 
 class ContentSearchAdapter(Adapter):
@@ -417,6 +471,14 @@ def items_to_observations(items: list, *, source_id: str, batch_id: str, reg: Re
             extras={"identity_method": method,
                     "classification_source": cls_src,
                     "shop_name": it.get("shop_name") or "",
+                    # 商品级报价区间/起订量/规格：缺失保留 None，不补默认值
+                    "price_high_reported": (str(it.get("price_high"))
+                                            if it.get("price_high") is not None else None),
+                    "moq": it.get("start_num"),
+                    "spec": it.get("spec"),
+                    "material": it.get("material"),
+                    "sell_counts": it.get("sell_counts"),
+                    "sell_counts_window": it.get("sell_counts_window") or "UNKNOWN",
                     "sales_status": sales.status, "sales_missing_reason": sales.reason,
                     "sales_metric_window": it.get("sales_metric_window") or "UNKNOWN",
                     "price_status": price.status,
