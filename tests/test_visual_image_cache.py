@@ -112,6 +112,15 @@ class TestLocalizeImage(unittest.TestCase):
         self.assertEqual(visual_assess._referer_for(URL), "https://www.yiwugo.com/",
                          "防盗链认来源站；用图片 CDN 自己的域名当 Referer 无效")
 
+    def test_默认缓存目录落在仓库根下(self):
+        """坑：路径层级算错会落到 Worktrees/<项目>/ 这一层，缓存看起来在写却没命中。"""
+        env = {k: v for k, v in os.environ.items() if k != "VISUAL_IMAGE_CACHE"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            d = visual_assess.image_cache_dir()
+        self.assertTrue(d.startswith(BASE), f"必须在仓库根 {BASE} 之下，实际 {d}")
+        self.assertEqual(os.path.relpath(d, BASE),
+                         os.path.join("data", "cache", "visual_images"))
+
 
 class TestAssessOneLocalize(unittest.TestCase):
     def setUp(self):

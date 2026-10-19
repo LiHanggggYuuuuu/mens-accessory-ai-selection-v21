@@ -107,7 +107,9 @@ def image_cache_dir() -> str:
     if env:
         return env
     here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.abspath(os.path.join(here, "..", "..", "..", ".."))
+    # here = <repo>/skills/product-scorecard/scripts → 上三级才是仓库根
+    # （坑：写成四级会落到 Worktrees/<项目名>/ 这一层，缓存"看起来在写、其实没命中"）
+    root = os.path.abspath(os.path.join(here, "..", "..", ".."))
     return os.path.join(root, "data", "cache", "visual_images")
 
 
