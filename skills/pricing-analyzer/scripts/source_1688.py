@@ -1,96 +1,37 @@
-"""
-1688 官方货源适配器
+"""1688 官方货源适配器（CLI 外壳）
 =========================================================
-通过官方开源 Skill next-1688/1688-shopkeeper 的 CLI 获取 1688 真实货源价，
-输出格式与货源输入约定完全兼容：
-    [{"category": "男士戒指", "sourcing_cost": 8.5, "source_shop": "1688:xx店铺", "offer_url": "..."}]
+真正的解析/错误分类在 `v2/sourcing1688.py`（可单测）。本文件只负责命令行参数、
+逐品类节流与落盘，避免「401 / 429 / 空集 / 坏 JSON」被压成同一个空列表。
+
+输出格式与货源输入约定兼容：
+    [{"category": "男士戒指", "sourcing_cost": 8.5, "source_shop": "1688:xx", "offer_url": "..."}]
 
 用法：
-    python source_1688.py --category "男士戒指"                 # 单个品类，输出 stdout
+    python source_1688.py --category "男士戒指"
     python source_1688.py --categories "戒指,手链,项链" --output real_sourcing.json
 
 依赖：
     external/1688-shopkeeper/ 已克隆并配置 AK（cli.py configure <API_KEY>）
-    注意：API Key 7 天自动失效，失效后需重新获取并 configure
+    注意：API Key 7 天自动失效，失效后需重新 configure
 
 网络注意：
-    本机代理（127.0.0.1:7897）会拦截 ainext.1688.com 请求，必须 NO_PROXY 直连。
+    本适配器**不覆盖**代理设置（2026-09-17 环境变更：原强制清空代理导致 100% 失败）。
+    需要直连时由调用方设置 NO_PROXY。
 """
 import argparse
 import json
 import os
-import subprocess
 import sys
 import time
 from datetime import datetime
 
-# scripts/source_1688.py → 上四级 = 项目根（skills/pricing-analyzer/scripts/）
+# scripts/source_1688.py → 上四级 = 项目根
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-SHOPKEEPER_CLI = os.path.join(BASE_DIR, "external", "1688-shopkeeper", "cli.py")
-PYTHON = sys.executable
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 
-# 2026-09-17 修复：本机网络环境已变更——原 127.0.0.1:7897 代理早已不存在，
-# 当前环境必须经本地代理（HTTPS_PROXY）才能出网，而原实现强制清空
-# HTTP_PROXY/HTTPS_PROXY 并把 *.1688.com 加入 NO_PROXY（直连），
-# 导致适配器 100% 报「Unable to connect to proxy 127.0.0.1:7897」。
-# 现改为**继承调用方的代理设置**（不覆盖、不强制直连）——需要直连时由调用方
-# 自行设置 NO_PROXY，脚本不再替调用方做网络策略决策。
-NO_PROXY_ENV = {}
-
-
-def run_cli(args: list) -> dict:
-    """调用 1688-shopkeeper CLI，返回 JSON dict
-    注意：不传 cwd（cli.py 内部用 __file__ 定位，Windows 中文路径下传 cwd 会 WinError 267）"""
-    env = dict(os.environ)
-    env.update(NO_PROXY_ENV)
-    proc = subprocess.run(
-        [PYTHON, SHOPKEEPER_CLI] + args,
-        capture_output=True, text=True, encoding="utf-8",
-        timeout=120, env=env,
-    )
-    if proc.returncode != 0:
-        return {"success": False, "markdown": proc.stderr.strip() or proc.stdout.strip(), "data": {}}
-    try:
-        return json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        # 兼容 stdout 尾部混入日志的情况：取最后一个 { 开头的完整 JSON
-        raw = proc.stdout
-        idx = raw.rfind("{")
-        if idx >= 0:
-            try:
-                return json.loads(raw[idx:])
-            except json.JSONDecodeError:
-                pass
-        return {"success": False, "markdown": f"输出解析失败: {raw[:300]}", "data": {}}
-
-
-def fetch_sourcing(category: str, limit: int = 3) -> list:
-    """搜索单个品类的 1688 货源，返回货源列表（与旧 linkfox 格式兼容）"""
-    result = run_cli(["search", "--query", category])
-    if not result.get("success"):
-        raise RuntimeError(f"1688 search 失败[{category}]: {result.get('markdown', '')[:200]}")
-
-    products = result.get("data", {}).get("products", []) or []
-    out = []
-    for p in products[:limit]:
-        if not isinstance(p, dict):
-            continue
-        cost = p.get("price")
-        if cost is None:
-            continue
-        # 审查 N7（8/21）：价格可能带 ¥/￥/元/件 等后缀，统一清洗后取首个数字
-        cost_text = str(cost).replace("¥", "").replace("￥", "").replace("元", "").strip()
-        try:
-            cost = float(cost_text)
-        except ValueError:
-            continue
-        out.append({
-            "category": category,
-            "sourcing_cost": cost,
-            "source_shop": f"1688:{p.get('title', '')[:40]}" if p.get("title") else "1688",
-            "offer_url": p.get("url", ""),
-        })
-    return out
+from v2.sourcing1688 import (AUTH_REQUIRED, CLI_MISSING, EMPTY, RETRYABLE,  # noqa: E402
+                             search_category, should_stop)
 
 
 def main():
@@ -101,6 +42,8 @@ def main():
     ap.add_argument("--limit", type=int, default=3, help="每品类取货源码数（默认 3）")
     ap.add_argument("--interval", type=float, default=8.0,
                     help="品类间请求间隔秒数（防 1688 限流，默认 8s）")
+    ap.add_argument("--timeout", type=float, default=60.0, help="单次调用超时秒数")
+    ap.add_argument("--retries", type=int, default=1, help="限流/网络类错误的重试次数")
     args = ap.parse_args()
 
     cats = []
@@ -109,39 +52,74 @@ def main():
     if args.categories:
         cats += [c.strip() for c in args.categories.split(",") if c.strip()]
     if not cats:
-        print(json.dumps({"status": "ERROR", "message": "请提供 --category 或 --categories"},
-                         ensure_ascii=False))
+        print(json.dumps({"status": "ERROR", "message": "请提供 --category 或 --categories",
+                          "code": "INVALID_RESPONSE"}, ensure_ascii=False))
         return 1
 
-    all_sourcing = []
-    errors = []
+    all_sourcing, statuses = [], []
+    stopped_by = None
     for i, cat in enumerate(cats):
         if i > 0:
             time.sleep(args.interval)  # 防限流：连续请求会被 1688 静默降级为空结果
-        try:
-            items = fetch_sourcing(cat, args.limit)
-            all_sourcing.extend(items)
-            print(f"✅ {cat}: {len(items)} 个货源", file=sys.stderr)
-        except Exception as e:  # noqa: BLE001
-            errors.append(f"{cat}: {e}")
-            print(f"⚠️ {cat}: {e}", file=sys.stderr)
+        oc, rows = search_category(cat, limit=args.limit, timeout=args.timeout)
+        attempt = 0
+        while oc.code in RETRYABLE and attempt < args.retries:
+            attempt += 1
+            time.sleep(min(2 ** attempt, 8))
+            oc, rows = search_category(cat, limit=args.limit, timeout=args.timeout)
+        all_sourcing.extend(rows)
+        statuses.append({**oc.to_dict(), "attempts": attempt + 1})
 
+        if oc.ok:
+            print(f"✅ {cat}: {len(rows)} 个货源", file=sys.stderr)
+        elif oc.code == EMPTY:
+            print(f"⚪ {cat}: 无匹配（已成功查询）", file=sys.stderr)
+        else:
+            print(f"⚠️ {cat}: {oc.code} {oc.message[:120]}", file=sys.stderr)
+        if should_stop(oc.code):
+            stopped_by = oc.code
+            rest = cats[i + 1:]
+            print(f"⛔ 触发熔断（{oc.code}）：剩余 {len(rest)} 个品类不再请求，"
+                  f"避免把「{oc.code}」误记成「这些品类都没货」", file=sys.stderr)
+            for c in rest:
+                statuses.append({"code": "SKIPPED", "query": c, "count": 0,
+                                 "message": f"上游 {oc.code} 熔断，未执行", "returncode": None,
+                                 "business_success": None, "business_code": None,
+                                 "http_status": None, "response_type": "", "stdout_len": 0,
+                                 "stderr_len": 0, "duration_ms": 0, "attempts": 0})
+            break
+
+    ok_n = sum(1 for s in statuses if s["code"] == "OK")
+    empty_n = sum(1 for s in statuses if s["code"] == "EMPTY")
+    fail_n = len(statuses) - ok_n - empty_n
+    summary = {
+        "categories": len(statuses), "ok": ok_n, "empty": empty_n, "failed": fail_n,
+        "stopped_by": stopped_by,
+        "data_completeness": ("COMPLETE" if fail_n == 0 else
+                             "PARTIAL" if ok_n + empty_n > 0 else "FAILED"),
+    }
     payload = {
         "_fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "_source": "1688-shopkeeper(官方开源 Skill)",
+        "_summary": summary,
+        "_status": statuses,
         "data": all_sourcing,
-        "_errors": errors,
     }
 
     if args.output:
         os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
         with open(args.output, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
-        print(json.dumps({"status": "OK", "count": len(all_sourcing),
-                          "path": args.output, "errors": errors}, ensure_ascii=False))
+        print(json.dumps({"status": "OK" if fail_n == 0 else "PARTIAL",
+                          "count": len(all_sourcing), "path": args.output,
+                          "_summary": summary}, ensure_ascii=False))
     else:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
-    return 0
+
+    # 认证类失败必须非零退出，否则自动化会把「AK 过期」当成功继续跑
+    if stopped_by in (AUTH_REQUIRED, CLI_MISSING):
+        return 2
+    return 0 if fail_n == 0 else 3
 
 
 if __name__ == "__main__":
