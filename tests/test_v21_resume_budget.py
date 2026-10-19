@@ -100,5 +100,41 @@ class T05Budget(unittest.TestCase):
         self.assertIn("不猜每日上限", st["source_quotas_note"])
 
 
+class BackfillLegacyLedger(unittest.TestCase):
+    """AC10 落地：旧账本必须能回填到 V2.1 分桶账本，且重复执行不重复计数。"""
+
+    def test_旧账本回填幂等(self):
+        import os
+        import sqlite3
+        import tempfile
+        import sys
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from scripts import backfill_budget_v21 as bf
+        from v2.store import Store
+
+        tmp = tempfile.mkdtemp(prefix="v21bf_")
+        db = os.path.join(tmp, "t.db")
+        Store(db)                                    # 建表
+        conn = sqlite3.connect(db)
+        try:
+            with conn:
+                for i in range(7):
+                    conn.execute(
+                        "INSERT INTO v2_request_ledger (batch_id, entry_id, source_id, "
+                        "scope, created_at) VALUES (?,?,?,?,?)",
+                        ("B1", f"e{i}", "shopme", "collect", "2026-10-11T10:00:00+08:00"))
+        finally:
+            conn.close()
+
+        first = bf.apply(db)
+        self.assertEqual(first["written"], 7)
+        from v2.store import Store as S
+        self.assertEqual(S(db).budget_state_v21("B1")["used"], 7)
+        # 再跑一次不得翻倍（续跑不清零、也不重复记账）
+        second = bf.apply(db)
+        self.assertEqual(second["written"], 0)
+        self.assertEqual(S(db).budget_state_v21("B1")["used"], 7)
+
+
 if __name__ == "__main__":
     unittest.main()
