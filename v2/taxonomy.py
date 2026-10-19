@@ -67,6 +67,18 @@ RULES: list[tuple[str, str]] = [
 # 只在标题里出现、但不构成品类的词（避免「口罩」被判成口罩链）
 _GUARD = re.compile(r"口罩(?!链|绳|挂)", re.I)
 
+# 服装类：不是配饰。降级通道会夹带（实测「男士帽子」返回毛衣/针织衫一批），
+# 必须在选品入口就剔除，而不是归到「未分类」再混进候选池。
+# 注意排除 裤链/西装口袋巾/袖扣等含服装词的配饰。
+APPAREL_PAT = re.compile(
+    r"毛衣(?!链)|针织衫|开衫|卫衣|夹克|外套|T恤|衬衫(?!夹)|打底衫|连衣裙|半身裙|"
+    r"羽绒|风衣|马甲|背心|睡衣|内衣|泳衣|裤(?!链)|鞋子?", re.I)
+
+
+def is_apparel(text: str) -> bool:
+    """标题描述的是服装而非配饰。"""
+    return bool(APPAREL_PAT.search(str(text or "")))
+
 
 class _Rules:
     def __init__(self, rules):
@@ -77,6 +89,9 @@ class _Rules:
         raw = str(text or "")
         if not raw.strip():
             return None, ""
+        if is_apparel(raw):
+            # 服装不是配饰：即使标题里堆了「方巾/肩章」等词也不归入配饰小类
+            return None, "APPAREL"
         low = raw.lower()
         for kw, sid in self.rules:
             if kw in low:

@@ -76,16 +76,11 @@ SYNONYMS = {
 RELEVANT = "RELEVANT"
 OFF_TOPIC = "OFF_TOPIC"
 
-# 品类词出现在标题里但**商品本身是服装**：1688 标题常把配饰词当卖点堆砌
-# （实测「肩章」返回夹克外套、「屁帘」返回针织头巾）。本批是配饰选品，服装一律不进。
-# 注意排除 裤链/西装/衬衫：这些是配饰的常见搭配词，不能误杀。
-_RE_APPAREL = re.compile(
-    r"夹克|外套|卫衣|T恤|打底衫|连衣裙|半身裙|羽绒|风衣|马甲|背心|睡衣|内衣|泳衣|"
-    r"裤(?!链)|鞋子?", re.I)
-
 
 def apparel_conflict(title: str) -> bool:
-    return bool(_RE_APPAREL.search(str(title or "")))
+    """商品本身是服装（不是配饰）。规则统一在 v2.taxonomy，避免两处定义漂移。"""
+    from .taxonomy import is_apparel
+    return is_apparel(title)
 
 
 def match_keyword(title: str, sid: str) -> str | None:

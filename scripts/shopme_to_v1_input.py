@@ -43,7 +43,7 @@ BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE not in sys.path:
     sys.path.insert(0, BASE)
 
-from v2.taxonomy import classify_or_unclassified  # noqa: E402
+from v2.taxonomy import classify_or_unclassified, is_apparel  # noqa: E402
 
 # 搜索词 → 细分类（与 config.SEED_KEYWORDS / 品类分类学对齐）
 KEYWORD_CATEGORY = {
@@ -194,13 +194,18 @@ def main() -> int:
             flat.append(p)
 
     seen, rows = set(), []
-    dropped_excluded = dropped_price = dropped_dup = 0
+    dropped_excluded = dropped_price = dropped_dup = dropped_apparel = 0
     for p in flat:
         pid = str(p.get("product_id") or "")
         if not pid or pid in seen:
             dropped_dup += 1
             continue
         seen.add(pid)
+        _text = f"{p.get('name') or ''} {p.get('original_name') or ''}"
+        # 服装不是配饰（降级通道实测会夹带整批毛衣/针织衫），入口即剔除
+        if is_apparel(_text):
+            dropped_apparel += 1
+            continue
         if is_excluded(p):
             dropped_excluded += 1
             continue
@@ -300,6 +305,7 @@ def main() -> int:
         "unclassified_ratio": round(n_unclass / max(1, len(rows)), 3),
         "taxonomy": "v2 52 小类标准分类（未分类不参与品类统计的解读）",
         "dropped_duplicate": dropped_dup,
+        "dropped_apparel_not_accessory": dropped_apparel,
         "dropped_excluded_female_couple_student": dropped_excluded,
         "dropped_price_invalid": dropped_price,
     }, ensure_ascii=False, indent=2))
