@@ -40,6 +40,9 @@ DETAIL_API = BASE_URL + "/api/product/detail.htm"
 
 DEFAULT_PAGE_SIZE = 60          # 实测上限 60
 MAX_PAGE_SIZE = 60
+# 报价合理性上限（元）：实测存在 sellPrice=99999999 分（999999.99 元）的占位价，
+# 这类值不是真实报价，必须置空并显式标注，不能当成「很贵的货源」参与利润计算。
+MAX_SANE_PRICE = 100000.0
 
 HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -76,20 +79,30 @@ def _now_iso() -> str:
 
 
 def _fen_to_yuan(raw) -> float | None:
-    """分 → 元；缺失/非法返回 None（不写 0 冒充免费）。"""
+    """分 → 元；缺失/非法/明显占位价返回 None（不写 0 冒充免费）。"""
     if raw in (None, "", 0, "0"):
         return None
     try:
         value = float(raw) / 100.0
     except (TypeError, ValueError):
         return None
-    return round(value, 2) if value > 0 else None
+    if value <= 0 or value > MAX_SANE_PRICE:
+        return None
+    return round(value, 2)
 
 
 def _clean_text(raw) -> str:
     s = str(raw or "")
     s = re.sub(r"[\r\n\t]+", " ", s)
     return re.sub(r"\s{2,}", " ", s).strip()
+
+
+def _is_abnormal_price(raw) -> bool:
+    """平台占位价（如 999999.99 元）——不是真实报价，必须显式标注。"""
+    try:
+        return float(raw) / 100.0 > MAX_SANE_PRICE
+    except (TypeError, ValueError):
+        return False
 
 
 def new_session():
@@ -237,6 +250,7 @@ def normalize_search_item(raw: dict, *, keyword: str = "") -> dict:
                       "maxPrice_fen": raw.get("maxPrice"),
                       "priceType": raw.get("priceType")},
         "price_type": str(raw.get("priceType") or ""),
+        "price_abnormal": _is_abnormal_price(raw.get("sellPrice")),
         "start_num": start_num,
         "spec": raw.get("spec"),
         "material": raw.get("material"),
@@ -377,6 +391,7 @@ def parse_detail(payload: dict) -> dict:
         "price_type": str(vo.get("priceType") or ""),
         "price_raw": {"sellPrice_fen": vo.get("sellPrice"), "maxPrice_fen": vo.get("maxPrice"),
                       "sku_prices_fen": [s.get("price") for s in skus][:20]},
+        "price_abnormal": _is_abnormal_price(vo.get("sellPrice")),
         "start_num": start_number,
         "sku_count": len(skus),
         "sku_stock": sku_stock,

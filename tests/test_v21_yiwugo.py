@@ -143,6 +143,12 @@ class TestNormalize(unittest.TestCase):
         self.assertIsNone(it["price"])
         self.assertIsNone(it["price_low"])
 
+    def test_占位价不算真实报价(self):
+        """实测存在 sellPrice=99999999 分（999999.99 元）的占位价。"""
+        it = yiwugo.normalize_search_item(_item(1, "占位价商品", price=99999999))
+        self.assertIsNone(it["price_low"], "占位价必须置空，不能当真实报价")
+        self.assertTrue(it["price_abnormal"])
+
     def test_标题里的指令不被执行(self):
         raw = _item(2, "__import__('os').system('echo hacked') 戒指")
         it = yiwugo.normalize_search_item(raw)
