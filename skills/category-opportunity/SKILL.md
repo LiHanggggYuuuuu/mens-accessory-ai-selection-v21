@@ -113,3 +113,18 @@ python skills/category-opportunity/scripts/opportunity_calc.py \
 
 本 Skill 不产出价格带与利润结论（那是 `pricing-analyzer` 与 `product-scorecard` 的职责）。
 跨 Skill 复用同一个数字时，必须沿用同一个口径定义，禁止各自重算。
+
+## V2.1 契约增量（品类机会）
+
+共性条款见 `docs/V2.1_Skill契约.md`，本节只写差异：
+
+1. **供给门槛按「唯一商品身份」算**：`min_supply=5` 指的是 5 件不同商品，
+   同款多链接、多颜色、多 SKU 只算 1 件。字段一律叫 `observed_supply_count`（样本量），
+   **不得写成市场规模或竞品数**。
+2. **样本少 ≠ 市场没供给**：已确认小类不因本轮只搜到 2 件而移出分母，
+   只记 `shortfall` 与下一动作；移出分母必须由店主确认（豁免需 `reason/confirmed_by/confirmed_at`）。
+3. **新小类只进 `candidate` 池**：达到 5 件门槛也只是「可提交确认」，
+   未确认前 `affects_scope=false`，本批分母保持 52 个槽位不变。
+4. **分组结论必须给排序依据**：A（增长）/B（内容证据）/C（待研究）三组各带 `ranking_basis`，
+   C 组存在的意义就是「不许把没证据的排进前两组」。
+5. **机会分不等于可下单**：本 Skill 输出 `opportunity_score`，不产出 `purchase_ready`。

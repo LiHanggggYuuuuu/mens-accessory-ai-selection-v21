@@ -44,6 +44,13 @@ class BudgetLedger:
         self.total = int(self.caps["_total"])
         # 来源级配额：未配置 = 未知，不做限制也不假装有上限
         self.source_caps = (self.cfg.get("source_request_quotas") or {})
+        # 账本表可能尚未建立（新库/独立脚本直接调用）——这里兜底建表，
+        # 否则 reserve 会在「no such table」上炸掉，掩盖真正的预算耗尽语义。
+        try:
+            from .store import ensure_schema
+            ensure_schema(self.db_path)
+        except Exception:  # noqa: BLE001 — 建表失败留给后续调用暴露真实错误
+            pass
 
     # ---------- 查询 ----------
     def _conn(self) -> sqlite3.Connection:

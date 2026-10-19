@@ -119,3 +119,18 @@ python skills/competitor-monitor/scripts/competitor_diff.py \
 
 **脏数据防御**：价格含 `¥`/区间、销量含 `万`/`k`/`+`/文本标签时由类型化解析器处理；
 时间戳用毫秒级避免同秒冲突；坏记录跳过不中断对比，但要在输出里计数。
+
+## V2.1 契约增量（竞品监控）
+
+共性条款见 `docs/V2.1_Skill契约.md`，本节只写差异：
+
+1. **缺失就 `DATA_MISSING`**：某店铺抓取失败 → 该店铺整体标 `DATA_MISSING` 并跳过，
+   **不得用 0 / 空数组冒充「没有新品」**；`coverage` 必须写 `COMPLETE/PARTIAL/MISSING`。
+2. **销量口径必须带窗口**：`sales_volume` 一律配 `sales_metric_window`（累计/近30天/UNKNOWN），
+   不同窗口的销量不可直接比较，也不可加成总数。
+3. **`competition_count` 不得来自搜索样本数**：搜索命中条数只能叫 `observed_supply_count`；
+   两者混用会被当成「竞品很多」的伪证据。
+4. **`confirmed_absent` 才是下架**：抓不到商品页可能是访问受限（`ACCESS_BLOCKED`），
+   与「确认没有」是两件事，前者不得写成 `price_drops` 或下架结论。
+5. **本 Skill 不改变选款状态**：竞品动态只作为评分卡「竞争」维的输入，
+   不得直接改 `selection_status`。

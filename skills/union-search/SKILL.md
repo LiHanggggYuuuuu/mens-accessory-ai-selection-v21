@@ -105,3 +105,19 @@ python skills/union-search/scripts/mediacrawler_import.py --input <导出.json> 
 本 Skill 的产物是「观测事实」。价格带、机会排行、推荐结论分别由
 `pricing-analyzer`、`category-opportunity`、`product-scorecard` 负责——
 避免同一件事在两处各算一遍、口径漂移。
+
+## V2.1 契约增量（联盟搜品）
+
+共性条款见 `docs/V2.1_Skill契约.md`，本节只写差异：
+
+1. **三态来源分别声明**：`implementation_status` / `auth_status` / `live_verified` 各写各的。
+   `taobao_union/jd_union/pdd_union` 当前是 `DECLARED + AUTH_REQUIRED + live_verified=false`，
+   **凭证没配就写 AUTH_REQUIRED，不许用样例数据宣称已接通**。
+2. **错误语义互斥**：401 → `AUTH_REQUIRED`（停止重试）；429 → `RATE_LIMITED`（按 `retry_after` 等）；
+   额度耗尽 → `QUOTA_EXHAUSTED`（**不重置账本**）；空数组 → `EMPTY`（不是 0 供给）。
+3. **销量保留原文**：`sales_raw` 原样保留（含「已拼10万+件」这类单位），
+   **不猜数值、不写 0**；能解析时另给 `sales_value` 并标 `sales_parse_basis`。
+4. **商品身份优先用平台 ID**：`platform_product_id` 缺失时才退化为标题+图哈希，
+   并写 `identity_method`，便于下游去重。
+5. **推广链接与商品链接分开**：`product_url`（可打开的商品页）与 `promotion_url`（带推广参数）
+   不得互相覆盖，两者都要留。

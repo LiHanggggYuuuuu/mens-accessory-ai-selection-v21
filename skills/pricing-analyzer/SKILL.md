@@ -128,3 +128,21 @@ python skills/pricing-analyzer/scripts/pricing_calc.py \
 价格可能含 `¥` / 千分位 / 区间（`"39.9-49.9"`）；销量含 `万` / `+` / 文本标签
 （`"已拼10万+件"`）；比例含 `%`。一律经类型化解析器处理，失败按缺失记录
 （带明确原因），**不中断整批**。
+
+## V2.1 契约增量（价格带与利润）
+
+共性条款见 `docs/V2.1_Skill契约.md`，本节只写差异：
+
+1. **`price_band=None` 就是「不设限」**：配置为 `None` 时不得回退成 30–400 之类的隐含区间；
+   脚本里也不许暗设默认带（V2.1 已删除该默认值）。
+2. **销量不可用就不加权**：`sales_volume` 拿不到数值时（如只有「热销商品」文本标签），
+   输出 `weighting: UNAVAILABLE` + `best_pricing_band.basis="SAMPLE_MODE"`，
+   并明写「样本数最多的价格桶 ≠ 最好卖」。
+3. **成本分级决定结论强度**：
+   - `CATEGORY_REFERENCE`（品类最低价）→ 只能给「品类参考毛利」，**不得**写成单品已验证毛利
+   - `VERIFIED_EQUIVALENT`（规格/SKU 级）→ 可参与单品利润结论，但仍需 `spec_known`
+   - 无货源 → `expected_margin=null` + `unknown_reason`，**不填 0、不填占位值**
+4. **毛利公式固定**：`(售价 − 进货价 − 售价×5% − 运费3) / 售价`，<10% 一票否决；
+   参数改动必须记 `assumptions`，不得悄悄换公式。
+5. **三层价格口径分开**：`sample_price` / `sourced_cost` / `suggested_price` 各自标注来源，
+   不得混用同一个数字。
