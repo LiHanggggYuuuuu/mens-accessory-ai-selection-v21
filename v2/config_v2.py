@@ -1,0 +1,107 @@
+# -*- coding: utf-8 -*-
+"""V2 单一配置源（PRD FR-07 §11.3）。
+
+所有预算、有效期、分数阈值、来源开关、费用、客群与偏好均来自**单一配置**，
+并写进批次快照；Skill 只引用配置项，不复制可能漂移的数值。
+凭证只引用**环境变量名**，日志与快照不保存密钥。
+
+默认业务范围保持 20–30 岁男性配饰；排除香水；不恢复已停用的价格上限（price_band=None）。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+try:
+    import config as legacy_config
+except Exception:  # noqa: BLE001
+    legacy_config = None
+
+# ---- 产品默认值（PRD §6.4；非平台限制）----
+DEFAULTS = {
+    "target_per_subcategory": 3,      # 每小类候选目标（按商品身份去重）
+    "base_sources": 2,                # 每类基础来源数（不足则记录降级）
+    "max_pages_per_query_source": 3,  # 每词每源最大页数
+    "page_size": 20,                  # 每页请求数量
+    "max_alias_queries_per_gap": 3,   # 每缺口小类最多别名补搜
+    "total_request_budget": 300,      # 全批请求预算（含重试/分页/详情/补证据）
+    "enrich_reserve": 50,             # 补证据预留（总预算子配额）
+    "explore_budget_ratio": 0.10,     # 探索预算占总请求预算比例
+    "concurrency_per_source": 1,
+    "concurrency_total": 3,
+    "soft_time_limit_minutes": 15,
+    "request_timeout_seconds": 30,
+    "visual_call_limit": 60,          # 视觉调用上限（件/批）
+    "new_paid_budget": 0,             # 新增付费服务预算
+    "max_retries": 2,
+    "retry_backoff_seconds": [2, 4],
+
+    # 费用（PRD §8.3：现有 5% 费率与 3 元运费迁为「待店主核实的默认估计」）
+    "platform_fee_rate": 0.05,
+    "shipping_cost": 3.0,
+    "packaging_cost": 0.0,
+    "inbound_freight_share": 0.0,
+    "return_loss_estimate": 0.0,
+    "marketing_cost": 0.0,
+    "other_per_unit_cost": 0.0,
+    "margin_deadline": 0.10,          # 基础贡献率 <10% 硬性不推荐
+    "margin_target": 0.30,
+    "offer_valid_days": 7,
+
+    # 评分
+    "score_threshold": 65,            # BUY
+    "score_strong": 80,               # STRONG_BUY
+    # 方案A（2026-10-18 店主拍板）：市场维（趋势/竞争/内容）批次性缺数据时，
+    # 门禁全过 + 贡献率≥10%（<10% 仍硬拒）+ 视觉分 ≥ 此值 → BUY。
+    # None = 关闭（恢复纯下限阈值口径）。市场缺口以置信区间披露。
+    "buy_min_visual": 12,
+
+    # 链接
+    "link_timeout_seconds": 10,
+    "link_max_hops": 5,
+    # 方案B（2026-10-18 店主拍板）：报告主链接=1688 货源，淘宝仅风格参考。
+    # "sourcing" → LINK_VALID 门禁看货源链接证据（product_key=1688:<offer_id>）；
+    # "taobao"   → 旧口径（门禁看淘宝链接）。
+    "link_gate_target": "sourcing",
+}
+
+# 六维权重（PRD §9.2）
+WEIGHTS = {"trend": 15, "competition": 15, "profit": 20, "content": 10,
+           "visual": 20, "reputation": 20}
+
+
+def _owner_prefs() -> dict:
+    if legacy_config is not None:
+        return dict(getattr(legacy_config, "OWNER_PREFERENCES", {}) or {})
+    return {}
+
+
+def v2_config() -> dict:
+    """组装 V2 配置（含店主偏好）。"""
+    cfg = dict(DEFAULTS)
+    prefs = _owner_prefs()
+    cfg["owner_preferences"] = prefs
+    # 保持店主既有偏好：受众 / 价格带（None=停用）/ 黑名单 / 风格
+    cfg["target_audience"] = prefs.get("target_audience", "20-30岁年轻男性")
+    cfg["price_band"] = prefs.get("price_band", None)
+    cfg["blocked_categories"] = list(prefs.get("blocked_categories", []) or [])
+    cfg["reject_style"] = list(prefs.get("reject_style", []) or [])
+    cfg["style_axes"] = list(prefs.get("style_axes", []) or [])
+    cfg["weights"] = dict(WEIGHTS)
+    return cfg
+
+
+def config_hash(cfg: dict | None = None) -> str:
+    """配置快照哈希（批次快照不可变）。"""
+    c = cfg or v2_config()
+    stable = {k: v for k, v in c.items() if k != "request_timeout_seconds"}
+    blob = json.dumps(stable, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def is_category_blocked(category: str, cfg: dict | None = None) -> bool:
+    c = cfg or v2_config()
+    return (category or "").strip() in (c.get("blocked_categories") or [])
