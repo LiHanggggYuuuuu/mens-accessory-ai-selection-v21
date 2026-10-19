@@ -282,4 +282,11 @@ def merge_offers(existing: list, new_rows: list, sid: str, query: str,
     rows = sorted(seen.values(),
                   key=lambda r: (r.get("sourcing_cost") is None,
                                  r.get("sourcing_cost") or 0))
-    return rows[:per_sub]
+    out = []
+    for r in rows[:per_sub]:
+        # 搜索观察值：只有品类词证据，**不是**目标商品的同款采购价。
+        # 显式定级，避免下游把「同小类最低价」当成商品级成本（恢复方案 §5.5）
+        out.append({**r, "match_level": "CATEGORY_REFERENCE",
+                    "evidence_type": "KEYWORD_CATEGORY",
+                    "match_note": "1688 搜索观察值，未核实与本店商品同款"})
+    return out

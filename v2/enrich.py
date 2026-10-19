@@ -348,22 +348,33 @@ def enrich_visual(batch_id: str, groups: list, *, store, cfg: dict | None = None
 # ---------------- 货源报价 ----------------
 
 def _match_level_of(row: dict, *, key: str | None, sub: str | None) -> str:
-    """匹配级别只按**已有证据**定，绝不向上取证（PRD FR-04 §8.3）。"""
-    explicit = (row.get("match_level") or "").strip().upper()
-    if explicit in (MATCH_EXACT_SKU, MATCH_VERIFIED_EQUIVALENT, MATCH_POSSIBLE,
-                    MATCH_CATEGORY_REFERENCE):
-        return explicit
+    """匹配级别只按**已有证据**定，绝不向上取证（PRD FR-04 §8.3）。
+
+    2026-10-19（恢复方案 §8 任务 9）：调用方声明的级别要过证据校验——
+    没有 SKU/规格/店主确认，只靠标题相似或品类词，最高只能是 POSSIBLE_MATCH；
+    越级声明会被降级（见 v2/match.verify_declared_level）。
+    """
+    from . import match as match_mod
+
     sku = str(row.get("sku") or "").strip()
     spec = str(row.get("spec") or row.get("sku_spec") or "").strip()
-    if key and sku:
-        return MATCH_EXACT_SKU
-    if key and spec:
-        return MATCH_VERIFIED_EQUIVALENT
-    if key:
-        return MATCH_POSSIBLE
-    if sub:
-        return MATCH_CATEGORY_REFERENCE
-    return MATCH_CATEGORY_REFERENCE
+    evidence = str(row.get("evidence_type") or "").strip().upper()
+    if not evidence:
+        # 未显式给证据类型时，按已有字段推断（不凭空升级）
+        if sku:
+            evidence = match_mod.EV_SKU_OBSERVED
+        elif spec:
+            evidence = match_mod.EV_SPEC_OBSERVED
+        elif key:
+            evidence = match_mod.EV_TITLE_SIMILARITY
+        else:
+            evidence = match_mod.EV_KEYWORD_CATEGORY
+    level, _reason, downgraded = match_mod.verify_declared_level(
+        row.get("match_level"), evidence_type=evidence, has_product_identity=bool(key),
+        sku=sku, spec=spec)
+    if downgraded:
+        row["_match_level_downgraded"] = _reason
+    return level
 
 
 def offers_from_rows(rows: list, *, source_id: str, default_platform: str = "",
