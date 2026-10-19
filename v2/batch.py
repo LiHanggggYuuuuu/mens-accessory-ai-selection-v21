@@ -575,7 +575,8 @@ def analyze(batch_id: str, *, store: Store | None = None, reg: Registry | None =
     """把采集结果转成评估与三份报告（不触发人工审核）。"""
     from . import pricing, reports, scoring
     from .categories import load_registry
-    from .coverage import compute_coverage, gap_reasons
+    from .coverage import (compute_coverage, gap_reasons, selection_status,
+                           sourcing_status, three_tier_coverage)
     from .enrich import load_maps_from_evidence, size_spec_of
     from .schemas import (CLASS_CONFIRMED, CLASS_ALIAS, Assessment)
     from .normalize import now_iso
@@ -756,6 +757,26 @@ def analyze(batch_id: str, *, store: Store | None = None, reg: Registry | None =
                             profit_note=(cont.unknown_reason if cont and base_rate is None else ""),
                             style_tag=(visual or {}).get("style_tag"),
                             gates_missing=gates, hard_rejects=hard, cfg=cfg)
+
+        # 选款状态与货源状态分离（2026-10-19，恢复方案 §8 任务 4）：
+        # SELECTED 只表示「款式可入选」，不等于可下单；采购就绪另由 sourcing_status 表达。
+        visual_score = ((visual or {}).get("visual_score")
+                        if visual and visual.get("status") == "ok" else None)
+        sel_status, sel_reason = selection_status(
+            decision=ar.decision, hard_rejects=ar.hard_rejects,
+            missing_gates=ar.missing_gates, visual_score=visual_score,
+            min_visual=(cfg.get("select_min_visual")
+                        if cfg.get("select_min_visual") is not None
+                        else cfg.get("buy_min_visual")),
+            link_gate_target=(cfg.get("link_gate_target") or "taobao"))
+        manual_source_confirmed = str(sourcing_state or "").upper() == "VALID"
+        src_status, src_reason = sourcing_status(
+            offer=product_offer,
+            match_level=(product_offer or {}).get("match_level"),
+            sourcing_link_state=sourcing_state,
+            spec=_offer_get(product_offer, "spec"),
+            moq=_offer_get(product_offer, "moq"),
+            manual_source_confirmed=manual_source_confirmed)
         rec = {
             "product_key": key, "legacy_product_id": None, "assessment_version": 1,
             "title": title, "platform": plat, "product_url": url,
@@ -796,6 +817,19 @@ def analyze(batch_id: str, *, store: Store | None = None, reg: Registry | None =
             "size_spec": (size_src if has_size else ""),
             "reputation_scope": q.get("reputation_scope"),
             "subcategory_gap": sub in gaps,
+            # ---- 选款 / 货源 双状态（互不冒充）----
+            "selection_status": sel_status,
+            "selection_reason": sel_reason,
+            "sourcing_status": src_status,
+            "sourcing_reason": src_reason,
+            # 同款性证据性质：AI 推断 ≠ 规格核实（恢复方案 §5.5）
+            "match_evidence": (
+                "" if not product_offer else
+                ("SPEC_OBSERVED" if str(_offer_get(product_offer, "spec") or "").strip()
+                 else "AI_INFERENCE")),
+            "spec_known": bool(str(_offer_get(product_offer, "spec") or "").strip()
+                               or _offer_get(product_offer, "moq") not in (None, "", "None")),
+            "owner_link_verified": manual_source_confirmed,
             "next_task": ("补商品级货源匹配" if not product_offer else
                           ("人工核验货源链接在售" if link_state != "VALID"
                            else "补齐视觉/口碑证据")),
@@ -820,6 +854,21 @@ def analyze(batch_id: str, *, store: Store | None = None, reg: Registry | None =
     cvg["evaluable"] = {"with_image": with_image, "with_price": with_price,
                         "image_ratio": round(with_image / n_groups, 4),
                         "price_ratio": round(with_price / n_groups, 4)}
+
+    # 三套覆盖口径（2026-10-19）：raw / selected / purchase_ready 并列，禁止用一个数字代替全部
+    tier = three_tier_coverage(records, reg, target)
+    tier["raw"] = {
+        "count": len(groups),
+        "major_coverage": cvg.get("major_coverage"),
+        "covered_majors": list(cvg.get("covered_majors") or []),
+        "uncovered_majors": list(cvg.get("uncovered_majors") or []),
+        "note": "采集通道返回值，未经客群/视觉/分类筛选；不能当作选款覆盖",
+    }
+    cvg["three_tier"] = tier
+    cvg["selection"] = tier["selection"]          # 正式推荐门禁只看这一套
+    cvg["purchase_ready"] = tier["purchase_ready"]
+    cvg["selection_status_counts"] = tier["selection_status_counts"]
+    cvg["sourcing_status_counts"] = tier["sourcing_status_counts"]
 
     exemptions = reports.load_exemptions(exemptions_path) if exemptions_path else []
     # 链接证据门禁审计：向下游披露本次评估的降级情况（INC-20261018）

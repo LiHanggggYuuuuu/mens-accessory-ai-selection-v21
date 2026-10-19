@@ -58,6 +58,10 @@ DEFAULTS = {
     # 门禁全过 + 贡献率≥10%（<10% 仍硬拒）+ 视觉分 ≥ 此值 → BUY。
     # None = 关闭（恢复纯下限阈值口径）。市场缺口以置信区间披露。
     "buy_min_visual": 12,
+    # 选款门槛（2026-10-19，恢复方案 §8 任务 4）：选款清单不依赖货源，
+    # 但仍要求「有设计感」——视觉分低于此值进 NEEDS_REVIEW，不进 SELECTED。
+    # None = 沿用 buy_min_visual。
+    "select_min_visual": None,
 
     # 链接
     "link_timeout_seconds": 10,

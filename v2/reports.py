@@ -44,12 +44,20 @@ KIND_COVERAGE = "coverage"
 
 
 def check_formal_gate(coverage: dict, exemptions: list, batch_id: str) -> tuple[bool, list]:
-    """正式推荐门禁：推荐须覆盖全部大类，或该大类有**本轮**用户确认豁免。
+    """正式推荐门禁：**选款**须覆盖全部大类，或该大类有**本轮**用户确认豁免。
+
+    2026-10-19 修正（恢复方案 §5.1）：此前取 `coverage["uncovered_majors"]`，
+    那是**原始采集**的大类覆盖——搜到 10 大类就判门禁通过，而最终选款只有 5 大类。
+    现在只认 `coverage["selection"]`（SELECTED 商品重算的大类覆盖）。
+    缺 `selection` 时按**不通过**处理，避免旧调用方悄悄拿到「全覆盖」。
 
     豁免必须绑定 batch_id、具体大类、用户确认记录、理由和时间；上轮豁免不得自动继承。
     """
     reasons = []
-    uncovered = list(coverage.get("uncovered_majors") or [])
+    sel = coverage.get("selection")
+    if not isinstance(sel, dict):
+        return False, ["缺少选款覆盖（selection）数据，无法确认是否覆盖全部大类"]
+    uncovered = list(sel.get("uncovered_majors") or [])
     if not uncovered:
         return True, []
     exempt_majors = {}
@@ -62,11 +70,11 @@ def check_formal_gate(coverage: dict, exemptions: list, batch_id: str) -> tuple[
     still = [m for m in uncovered if m not in exempt_majors]
     for m in uncovered:
         if m in exempt_majors:
-            reasons.append(f"大类「{m}」缺推荐但已获本轮店主确认豁免"
+            reasons.append(f"大类「{m}」缺选款但已获本轮店主确认豁免"
                            f"（{exempt_majors[m].get('confirmed_by')}，"
                            f"{exempt_majors[m].get('confirmed_at')}）：{exempt_majors[m].get('reason')}")
     for m in still:
-        reasons.append(f"大类「{m}」无推荐商品且无本轮豁免")
+        reasons.append(f"大类「{m}」无合格选款且无本轮豁免")
     return (len(still) == 0), reasons
 
 
@@ -163,9 +171,22 @@ def _fmt_bands(r: dict) -> str:
 
 
 def render_recommended(res: dict, *, batch_id: str, limit: int = 60) -> str:
-    out = [f"# 推荐清单 — 批次 {batch_id}", ""]
+    cov = res["summary"].get("coverage") or {}
+    pr = cov.get("purchase_ready") or {}
+    sel = cov.get("selection") or {}
+    out = [f"# 可采购清单 — 批次 {batch_id}", ""]
+    out.append(f"> 本清单 = **选款合格 + 货源已核验**（采购就绪）。"
+               f"当前 {len(res['recommended'])} 件，覆盖 "
+               f"{len(pr.get('covered_majors') or [])} 个大类、"
+               f"{pr.get('subcategories_covered') or 0} 个小类。")
+    if sel.get("count"):
+        out.append(f"> 只想要「看得全」的选款清单，请看同目录的 `selection.md`"
+                   f"（合格选款 {sel.get('count')} 件，覆盖 "
+                   f"{len(sel.get('covered_majors') or [])} 个大类、"
+                   f"{sel.get('subcategories_covered')} 个小类，不要求先有货源）。")
+    out.append("")
     if not res["gate_passed"]:
-        out += ["> ⚠️ **正式推荐门禁未通过**：以下为「草稿」候选摘要，不表示正式推荐完成。", ""]
+        out += ["> ⚠️ **选款覆盖门禁未通过**：以下为「草稿」候选摘要，不表示正式推荐完成。", ""]
         for r in res["gate_reasons"]:
             out.append(f"> - {r}")
         out.append("")
@@ -207,6 +228,69 @@ def render_recommended(res: dict, *, batch_id: str, limit: int = 60) -> str:
             out.append(f"- 验证提示：{r['verification_notes']}")
         out.append(f"- 证据完整度：{r.get('evidence_completeness')}｜置信 {r.get('confidence')}")
         out.append("")
+    return "\n".join(out)
+
+
+def render_selection(res: dict, *, batch_id: str, per_sub: int = 3) -> str:
+    """全品类选款清单（2026-10-19，恢复方案 §6.1 清单 1）。
+
+    与「可采购清单」的区别：本清单**不要求已有货源**，只要款式符合店主定位与选款门槛。
+    每件标注货源状态（CONFIRMED / POSSIBLE_MATCH / UNKNOWN / UNAVAILABLE），
+    因此 1688 额度耗尽时仍能看到完整选款，而不是「一件都不出」。
+    """
+    from .categories import load_registry
+    reg = load_registry()
+    sel = res["summary"].get("coverage", {}).get("selection") or {}
+    prods = [p for p in res["summary"].get("products") or []
+             if p.get("selection_status") == "SELECTED"]
+    by_sub: dict = {}
+    for p in prods:
+        sid = p.get("subcategory_id")
+        if not sid:
+            continue
+        by_sub.setdefault(sid, []).append(p)
+    for sid in by_sub:
+        by_sub[sid].sort(key=lambda p: (
+            -(float(p.get("score_upper") or 0)),
+            -(float(((p.get("dimensions") or {}).get("visual") or {}).get("score") or 0))))
+    out = [f"# 全品类选款清单 — 批次 {batch_id}", "",
+           "> 本清单是**选款成果**，不是可下单推荐。每件按视觉分/评分上限排序，"
+           "每小类默认展示前 %d 件。" % per_sub,
+           "> 采购就绪另见 `recommended.md`（要求货源已核验）。", ""]
+    out.append(f"- 合格选款：**{len(prods)} 件**；覆盖 "
+               f"**{len(sel.get('covered_majors') or [])}/{reg.enabled_major_ids().__len__()} 大类**、"
+               f"**{sel.get('subcategories_covered')}/{len(reg.enabled_subcategory_ids())} 小类**；"
+               f"达到每类 {per_sub} 件的小类 {sel.get('subcategories_meeting_target')} 个")
+    dist = sel.get("depth_distribution") or {}
+    out.append(f"- 每小类件数分布："
+               + "｜".join(f"{k} 件 {v} 个小类" for k, v in dist.items()))
+    out.append("")
+    for major in reg.enabled_major_ids():
+        subs = [s for s in reg.enabled_subcategory_ids() if reg.major_of(s) == major]
+        items = {s: by_sub.get(s) or [] for s in subs}
+        n = sum(len(v) for v in items.values())
+        out.append(f"## {major}（{n} 件 / {len([s for s in subs if items[s]])} 小类）")
+        out.append("")
+        for sid in subs:
+            got = items[sid]
+            if not got:
+                out.append(f"### {sid}（0 件）— 缺口，待补搜")
+                continue
+            out.append(f"### {sid}（{len(got)} 件，展示 {min(per_sub, len(got))}）")
+            for p in got[:per_sub]:
+                vis = ((p.get("dimensions") or {}).get("visual") or {}).get("score")
+                out.append(f"- {p.get('title') or '(无标题)'}")
+                out.append(f"  - ¥{p.get('price_low')}｜视觉 {vis}/20｜评分上限 "
+                           f"{p.get('score_upper')}｜{p.get('decision')}"
+                           f"｜货源 {p.get('sourcing_status')}"
+                           + ("（规格待补）" if p.get("sourcing_status") == "CONFIRMED"
+                              and not p.get("spec_known") else ""))
+                if p.get("sourcing_url"):
+                    out.append(f"  - 货源（1688）：{p['sourcing_url']}"
+                               f"（{p.get('sourcing_link_state')}）")
+                out.append(f"  - 款式参考：{p.get('product_url') or '-'}"
+                           f"（{p.get('reference_link_state') or p.get('link_state')}）")
+            out.append("")
     return "\n".join(out)
 
 
@@ -264,36 +348,71 @@ def render_verification(res: dict, *, batch_id: str, limit: int = 60) -> str:
 
 def render_coverage(res: dict, *, batch_id: str, limit: int = 200) -> str:
     c = res["summary"]["coverage"]
+    tier = c.get("three_tier") or {}
+    raw = tier.get("raw") or {}
+    sel = tier.get("selection") or {}
+    pur = tier.get("purchase_ready") or {}
     out = [f"# 覆盖缺口清单 — 批次 {batch_id}", "",
            f"- 启用小类：{c.get('enabled_subcategories')}｜启用大类：{c.get('enabled_majors')}",
-           f"- 计划覆盖率：{c.get('plan_coverage'):.0%}"
-           f"（planned {c.get('plan_coverage_detail', {}).get('planned')}"
-           f"/{c.get('plan_coverage_detail', {}).get('total')}）",
-           f"- 任务核算率：{c.get('task_accounting'):.0%}"
-           f"（terminal {c.get('task_accounting_detail', {}).get('terminal')}"
-           f"/{c.get('task_accounting_detail', {}).get('planned_tasks')}）",
-           f"- 有效搜索覆盖率：{c.get('effective_search_coverage'):.0%}",
-           f"- 小类候选达标率：{c.get('subcategory_meet_rate'):.0%}（目标/类 {c.get('target_per_subcategory')}）",
-           f"- 大类覆盖率：{c.get('major_coverage'):.0%}",
-           f"- 平台分布：{json.dumps(c.get('platform_distribution') or {}, ensure_ascii=False)}",
-           f"- 有效候选：{c.get('valid_candidates')}｜可评估率："
-           f"{json.dumps(c.get('evaluable') or {}, ensure_ascii=False)}",
-           f"- 新款探索（新颖性）：{json.dumps(c.get('novelty') or {}, ensure_ascii=False)}",
-           "", "## 缺口明细（多原因，不统称「数据缺失」）"]
-    gaps = c.get("depth_shortfall") or {}
+           "",
+           "## 三套覆盖（必须分开看，不能用一个数字代表全部）",
+           "",
+           "| 口径 | 件数 | 大类 | 达标小类 | 小类达标率 | 每类件数分布 |",
+           "|---|---:|---:|---:|---:|---|"]
+    for label, blk, note in (("搜到（原始采集）", raw, "未筛选，不能当选款覆盖"),
+                             ("符合选款要求", sel, "客群/视觉/分类/规格门槛通过"),
+                             ("采购已确认", pur, "另有货源且链接已核验在售")):
+        dist = blk.get("depth_distribution") or {}
+        # 原始采集没有「按小类达标」概念（未筛选），不能显示 0% 冒充「全部不达标」
+        meet = blk.get("subcategories_meeting_target")
+        rate = (f"{(blk.get('subcategory_meet_rate') or 0):.0%}"
+                if meet is not None else "-")
+        out.append(f"| {label} | {blk.get('count', 0)} | "
+                   f"{len(blk.get('covered_majors') or [])}/{c.get('enabled_majors')} | "
+                   f"{meet if meet is not None else '-'} | {rate} | "
+                   + ("｜".join(f"{k}:{v}" for k, v in dist.items()) or "-") + " |")
+    out.append("")
+    out.append(f"- 说明：搜到={raw.get('note') or '-'}；选款目标每小类 "
+               f"{c.get('target_per_subcategory')} 件。")
+    out.append(f"- 选款状态分布：{json.dumps(c.get('selection_status_counts') or {}, ensure_ascii=False)}")
+    out.append(f"- 货源状态分布：{json.dumps(c.get('sourcing_status_counts') or {}, ensure_ascii=False)}")
+    out.append(f"- 选款覆盖大类：{'、'.join(sel.get('covered_majors') or []) or '（无）'}")
+    out.append(f"- 选款未覆盖大类：{'、'.join(sel.get('uncovered_majors') or []) or '（无）'}")
+    out.append("")
+    out += [f"- 计划覆盖率：{c.get('plan_coverage'):.0%}"
+            f"（planned {c.get('plan_coverage_detail', {}).get('planned')}"
+            f"/{c.get('plan_coverage_detail', {}).get('total')}）",
+            f"- 任务核算率：{c.get('task_accounting'):.0%}"
+            f"（terminal {c.get('task_accounting_detail', {}).get('terminal')}"
+            f"/{c.get('task_accounting_detail', {}).get('planned_tasks')}）",
+            f"- 有效搜索覆盖率：{c.get('effective_search_coverage'):.0%}",
+            f"- 平台分布：{json.dumps(c.get('platform_distribution') or {}, ensure_ascii=False)}",
+            f"- 有效候选：{c.get('valid_candidates')}｜可评估率："
+            f"{json.dumps(c.get('evaluable') or {}, ensure_ascii=False)}",
+            f"- 新款探索（新颖性）：{json.dumps(c.get('novelty') or {}, ensure_ascii=False)}",
+            "", "## 缺口明细（多原因，不统称「数据缺失」）"]
+    # 缺口按**选款**口径算（不是原始采集）：SELECTED 商品不足目标件数的小类
+    gaps = (sel.get("shortfall") if sel else None) or c.get("depth_shortfall") or {}
     details = res["summary"].get("gap_reasons") or {}
     shown = sorted(gaps)[:limit]
-    out.append(f"共 {len(gaps)} 个小类未达标；本页展示 {len(shown)}。")
+    out.append(f"共 {len(gaps)} 个选款缺口小类；本页展示 {len(shown)}。")
     out.append("")
     for sid in shown:
         d = details.get(sid, {})
-        out.append(f"- **{sid}**：缺 {gaps[sid]} 件；已执行 {len(d.get('queries') or [])} 个查询、"
-                   f"{d.get('pages', 0)} 页、见 {d.get('seen_records', 0)} 条；"
-                   f"原因 {', '.join(d.get('reasons') or ['未说明'])}")
+        sel_n = (sel.get("depth") or {}).get(sid)
+        if d:
+            out.append(f"- **{sid}**：选款 {sel_n} 件，缺 {gaps[sid]} 件；已执行 "
+                       f"{len(d.get('queries') or [])} 个查询、"
+                       f"{d.get('pages', 0)} 页、见 {d.get('seen_records', 0)} 条；"
+                       f"原因 {', '.join(d.get('reasons') or ['未说明'])}")
+        else:
+            # 历史批次没有按小类记录检索过程，如实说「无记录」，不写成「原因未说明」
+            out.append(f"- **{sid}**：选款 {sel_n} 件，缺 {gaps[sid]} 件；"
+                       f"本批未记录该小类的检索明细（NO_QUERY_RECORD），无法归因")
         if d.get("queries"):
             out.append(f"  - 试过的词：{'、'.join(str(q) for q in d['queries'][:8])}")
     out.append("")
-    out.append("## 大类覆盖")
+    out.append("## 大类覆盖（原始采集口径；选款口径见上方表格）")
     out.append(f"- 已覆盖：{'、'.join(c.get('covered_majors') or []) or '（无）'}")
     out.append(f"- 未覆盖：{'、'.join(c.get('uncovered_majors') or []) or '（无）'}")
     out.append("")
@@ -345,6 +464,7 @@ def write_reports(batch_dir, res: dict, *, batch_id: str) -> dict:
             f.write(text)
         paths[name] = p
 
+    _w("selection.md", render_selection(res, batch_id=batch_id))
     _w("recommended.md", render_recommended(res, batch_id=batch_id))
     _w("verification.md", render_verification(res, batch_id=batch_id))
     _w("coverage.md", render_coverage(res, batch_id=batch_id))

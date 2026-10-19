@@ -5,6 +5,19 @@
 空类目不得贡献覆盖（P01）；AUTH_REQUIRED/BUDGET_EXHAUSTED 不算成功搜索。
 
 T17：单件商品只为一个**主小类**贡献深度，次级标签不重复计数。
+
+2026-10-19（恢复方案 §8 任务 3/4）新增**三套覆盖口径**，禁止用一个数字代表全部：
+
+  raw            搜到：采集通道返回并去重的商品（load_groups）
+  selected       符合选款要求：客群/品类/视觉/规格/分类等选款门槛通过
+  purchase_ready 采购已确认：另有商品级货源 + 货源链接经人工核验在售
+
+`check_formal_gate()` 只看 selected；raw 覆盖 100% 不代表选款覆盖 100%。
+
+同时新增两个**互相独立**的状态（不再让 SELECTED 直接等于旧 BUY）：
+
+  selection_status  SELECTED / NEEDS_REVIEW / REJECTED
+  sourcing_status   UNKNOWN / POSSIBLE_MATCH / CONFIRMED / UNAVAILABLE
 """
 from __future__ import annotations
 
@@ -14,6 +27,21 @@ from .errors import AUTH_REQUIRED, ACCESS_BLOCKED, BUDGET_EXHAUSTED, TIME_EXHAUS
 
 SUCCESS_SEARCH_CODES = {OK, EMPTY}
 NOT_SUCCESS_CODES = {AUTH_REQUIRED, ACCESS_BLOCKED, BUDGET_EXHAUSTED, TIME_EXHAUSTED}
+
+# ---- 选款状态（与采购状态分离）----
+SELECTED = "SELECTED"
+NEEDS_REVIEW = "NEEDS_REVIEW"
+REJECTED = "REJECTED"
+SELECTION_STATUSES = (SELECTED, NEEDS_REVIEW, REJECTED)
+
+# ---- 货源状态 ----
+SOURCING_CONFIRMED = "CONFIRMED"
+SOURCING_POSSIBLE = "POSSIBLE_MATCH"
+SOURCING_UNKNOWN = "UNKNOWN"
+SOURCING_UNAVAILABLE = "UNAVAILABLE"
+SOURCING_STATUSES = (SOURCING_CONFIRMED, SOURCING_POSSIBLE,
+                     SOURCING_UNKNOWN, SOURCING_UNAVAILABLE)
+
 
 # 一条有效候选的判定（PRD §4）
 REASON_NO_IDENTITY = "NO_STABLE_IDENTITY"
@@ -238,3 +266,139 @@ def gap_reasons(coverage: dict, tasks: list) -> dict:
             "reasons": reasons or ["INSUFFICIENT_RELEVANT_ITEMS"],
         }
     return out
+
+
+# ---------- 选款状态 / 货源状态（2026-10-19，恢复方案 §8 任务 4） ----------
+
+def _scoring_gates():
+    """延迟导入，避免 coverage ←→ scoring 的模块级循环。"""
+    from . import scoring
+    return scoring
+
+
+def selection_status(*, decision: str, hard_rejects: list | None,
+                     missing_gates: list | None, visual_score,
+                     min_visual: float | None = None,
+                     link_gate_target: str = "sourcing") -> tuple[str, str]:
+    """选款状态：只看**选款门槛**，不看货源。
+
+    REJECTED      硬性不符合（客群/黑名单/贡献率<10%/链接实测失效）
+    NEEDS_REVIEW  选款门槛未完成（缺品类/缺图或缺视觉/缺规格/客群不可判定）
+                  或视觉分低于选款门槛
+    SELECTED      选款门槛全部通过（货源状态另行计算，可能仍未采购就绪）
+
+    返回 (状态, 原因)。原因用于报告解释，不改变计数。
+    """
+    sc = _scoring_gates()
+    missing = set(missing_gates or [])
+    if hard_rejects:
+        return REJECTED, "硬性不符合：" + "；".join(hard_rejects)
+    # 货源链接门禁不属于选款门槛；旧口径（taobao）下链接即商品链接，属真实来源门槛
+    sourcing_gate = "LINK_VALID" if (link_gate_target or "") == "sourcing" else ""
+    sel_gates = {sc.GATE_CATEGORY, sc.GATE_PRIMARY_IMAGE_VISUAL, sc.GATE_SIZE_SPEC,
+                 sc.GATE_AUDIENCE, sc.GATE_AUDIENCE_REVIEW}
+    if not sourcing_gate:
+        sel_gates.add("LINK_VALID")
+    hit = sorted(missing & sel_gates)
+    if hit:
+        return NEEDS_REVIEW, "选款门槛未完成：" + "；".join(hit)
+    if min_visual is not None and (visual_score is None or float(visual_score) < float(min_visual)):
+        if visual_score is None:
+            return NEEDS_REVIEW, "视觉未评估（不按合格计）"
+        return NEEDS_REVIEW, f"视觉分{float(visual_score):.0f} < 选款门槛{float(min_visual):.0f}"
+    return SELECTED, "选款门槛全部通过" + ("（采购另行核验）" if sourcing_gate else "")
+
+
+def sourcing_status(*, offer: dict | None, match_level: str | None = None,
+                    sourcing_link_state: str | None = None,
+                    spec: str | None = None, moq=None,
+                    manual_source_confirmed: bool = False) -> tuple[str, str]:
+    """货源状态：把「搜到的报价」与「同款推断」分开，未核实不冒充可下单。
+
+    UNAVAILABLE   货源链接已实测失效（不能再采购）
+    CONFIRMED     商品级匹配 + 货源链接人工核验在售 + （有规格/起订量 **或** 店主确认过该货源）
+    POSSIBLE_MATCH 有商品级匹配，但链接未核验 / 只有 AI 同款推断且规格未知
+    UNKNOWN       没有商品级报价（仅品类参考价不算）
+    """
+    from .schemas import MATCH_LEVELS_PRODUCT_GRADE
+    if (sourcing_link_state or "").upper() == "INVALID":
+        return SOURCING_UNAVAILABLE, "货源链接已实测失效"
+    level = match_level or ((offer or {}).get("match_level"))
+    if not offer or level not in MATCH_LEVELS_PRODUCT_GRADE:
+        return SOURCING_UNKNOWN, ("无商品级货源（品类参考价不可用于利润）" if not offer
+                                  else f"匹配级别 {level or '-'} 不足以支撑商品级成本")
+    has_spec = bool(str(spec or "").strip()) or moq not in (None, "", "None")
+    if (sourcing_link_state or "").upper() == "VALID":
+        if has_spec:
+            return SOURCING_CONFIRMED, "货源已人工核验在售，且有规格/起订量"
+        if manual_source_confirmed:
+            return SOURCING_CONFIRMED, "货源已人工核验在售，店主确认过该货源（规格待补）"
+        return SOURCING_POSSIBLE, "货源在售已核验，但同款性/规格未经确认"
+    if has_spec:
+        return SOURCING_POSSIBLE, "有商品级匹配与规格，但货源链接未核验在售"
+    return SOURCING_POSSIBLE, "有商品级匹配，但链接未核验且规格未知"
+
+
+def coverage_of_records(records: list, reg: Registry, target: int = 3, *,
+                        statuses: tuple[str, ...] = (SELECTED,),
+                        field: str = "selection_status") -> dict:
+    """按状态过滤后重算覆盖（selected / purchase_ready 共用）。"""
+    picked = [r for r in records if (r.get(field) in statuses)]
+    enabled_subs = reg.enabled_subcategory_ids()
+    enabled_majors = reg.enabled_major_ids()
+    depth = {sid: 0 for sid in enabled_subs}
+    covered_majors = set()
+    per_major: dict = {}
+    for r in picked:
+        sid = r.get("subcategory_id")
+        if sid not in depth:
+            continue
+        depth[sid] += 1
+        mid = reg.major_of(sid)
+        if mid:
+            covered_majors.add(mid)
+            per_major[mid] = per_major.get(mid, 0) + 1
+    dist = {"0": 0, "1": 0, "2": 0, "3+": 0}
+    for sid in enabled_subs:
+        n = depth[sid]
+        dist["0" if n == 0 else "1" if n == 1 else "2" if n == 2 else "3+"] += 1
+    n_sub = max(1, len(enabled_subs))
+    return {
+        "count": len(picked),
+        "field": field,
+        "statuses": list(statuses),
+        "target_per_subcategory": target,
+        "depth": depth,
+        "subcategories_covered": len([s for s in enabled_subs if depth[s] > 0]),
+        "subcategories_meeting_target": len([s for s in enabled_subs if depth[s] >= target]),
+        "subcategory_meet_rate": round(
+            len([s for s in enabled_subs if depth[s] >= target]) / n_sub, 4),
+        "major_coverage": round(len(covered_majors) / len(enabled_majors), 4)
+        if enabled_majors else 0.0,
+        "covered_majors": sorted(covered_majors),
+        "uncovered_majors": [m for m in enabled_majors if m not in covered_majors],
+        "per_major": per_major,
+        "depth_distribution": dist,   # 每小类 0/1/2/3+ 件的小类数
+        "shortfall": {s: target - depth[s] for s in enabled_subs if depth[s] < target},
+    }
+
+
+def three_tier_coverage(records: list, reg: Registry, target: int = 3) -> dict:
+    """raw / selected / purchase-ready 三套覆盖，报告必须并列展示。"""
+    selected = coverage_of_records(records, reg, target,
+                                   statuses=(SELECTED,), field="selection_status")
+    purchase = coverage_of_records(records, reg, target,
+                                   statuses=(SOURCING_CONFIRMED,), field="sourcing_status")
+    rejected = len([r for r in records if r.get("selection_status") == REJECTED])
+    review = len([r for r in records if r.get("selection_status") == NEEDS_REVIEW])
+    return {
+        "raw": {"count": len(records)},
+        "selection": selected,
+        "purchase_ready": purchase,
+        "selection_status_counts": {SELECTED: selected["count"], NEEDS_REVIEW: review,
+                                    REJECTED: rejected},
+        "sourcing_status_counts": {
+            s: len([r for r in records if r.get("sourcing_status") == s])
+            for s in SOURCING_STATUSES},
+    }
+

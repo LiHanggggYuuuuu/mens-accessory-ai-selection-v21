@@ -365,7 +365,11 @@ class TestReportsAndMigrate(unittest.TestCase):
         out = vb.analyze("RPT003", store=self.store, reg=self.reg, cfg=cfg,
                          batches_root=self.batches_root)
         self.assertFalse(out["gate_passed"])
-        cvg = {"uncovered_majors": ["头饰", "耳饰"]}
+        # 2026-10-19：门禁只看「选款覆盖」selection，不再认原始采集的顶层 uncovered_majors
+        cvg = {"selection": {"uncovered_majors": ["头饰", "耳饰"]}}
+        ok0, _ = reports.check_formal_gate({"uncovered_majors": ["头饰", "耳饰"]},
+                                           [], "RPT003")
+        self.assertFalse(ok0, "缺 selection 的旧口径必须按不通过处理（不得悄悄放行）")
         stale = [{"batch_id": "OLD_BATCH", "major_id": "头饰", "reason": "上轮原因",
                   "confirmed_by": "店主", "confirmed_at": "2026-10-01T10:00:00+08:00"}]
         ok, reasons = reports.check_formal_gate(cvg, stale, "RPT003")
