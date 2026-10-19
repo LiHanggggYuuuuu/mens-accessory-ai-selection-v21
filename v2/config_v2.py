@@ -60,8 +60,29 @@ DEFAULTS = {
     "buy_min_visual": 12,
     # 选款门槛（2026-10-19，恢复方案 §8 任务 4）：选款清单不依赖货源，
     # 但仍要求「有设计感」——视觉分低于此值进 NEEDS_REVIEW，不进 SELECTED。
-    # None = 沿用 buy_min_visual。
+    # None = 沿用 buy_min_visual（保留旧键给已有批次快照，不删）。
     "select_min_visual": None,
+
+    # ---- V2.1（PRD V2.1 §5.2/§7.1，2026-10-19）----
+    # 正式选款视觉门槛：12/20（与现行 BUY 视觉下限一致，作为**产品默认值**固定）。
+    # 研究候选沿用 8 分筛查，但单列 research_candidates，不计入正式选款覆盖。
+    "selection_min_visual": 12,
+    "research_min_visual": 8,
+    # 观测/可售证据有效期（天）：超期 → STALE，不得用导入时间刷新。
+    "selection_observation_valid_days": 7,
+    # 搜索缓存 TTL（小时）：只缓存成功或正常空集，错误状态不缓存成空结果。
+    "search_cache_ttl_hours": 24,
+    # 预算桶（属于同一本总账，不是额外额度）：
+    #   BASE_GAP = total - enrich_reserve - explore_quota
+    #   ENRICH   = enrich_reserve
+    #   EXPLORE  = floor(total * explore_budget_ratio)
+    "budget_ledger_version": "v21",
+    # 选款规则版本（写入批次快照与评估，便于回溯「当时按什么规则判的」）
+    "selection_policy_version": "selection-v21",
+    "category_version": "v1-10x52",
+    # 52 个槽位存在同义/上下位重叠，首版**维持 52 个已确认槽位**不合并，
+    # 仅输出「分类整理建议」；重叠时一款只计入其主槽位。
+    "disclose_category_overlap": True,
 
     # 链接
     "link_timeout_seconds": 10,
@@ -109,3 +130,35 @@ def config_hash(cfg: dict | None = None) -> str:
 def is_category_blocked(category: str, cfg: dict | None = None) -> bool:
     c = cfg or v2_config()
     return (category or "").strip() in (c.get("blocked_categories") or [])
+
+
+# ---- 预算桶（PRD V2.1 §7.1）----
+BUCKET_BASE_GAP = "BASE_GAP"
+BUCKET_ENRICH = "ENRICH"
+BUCKET_EXPLORE = "EXPLORE"
+BUCKETS = (BUCKET_BASE_GAP, BUCKET_ENRICH, BUCKET_EXPLORE)
+
+
+def budget_buckets(cfg: dict | None = None) -> dict:
+    """三桶额度。三者之和 = total_request_budget，**不是**额外额度。
+
+    BASE_GAP = total − enrich_reserve − floor(total × explore_budget_ratio)
+    这就是 PRD 的「300 = 220 + 50 + 30」，但由配置算出来，不硬编码。
+    """
+    c = cfg or v2_config()
+    total = int(c.get("total_request_budget", 300))
+    enrich = int(c.get("enrich_reserve", 50))
+    explore = int(total * float(c.get("explore_budget_ratio", 0.10)))
+    base_gap = max(0, total - enrich - explore)
+    return {BUCKET_BASE_GAP: base_gap, BUCKET_ENRICH: enrich, BUCKET_EXPLORE: explore,
+            "_total": total}
+
+
+def selection_min_visual(cfg: dict | None = None) -> float:
+    """正式选款视觉门槛（回退链：selection_min_visual → select_min_visual → buy_min_visual）。"""
+    c = cfg or v2_config()
+    for key in ("selection_min_visual", "select_min_visual", "buy_min_visual"):
+        v = c.get(key)
+        if v is not None:
+            return float(v)
+    return 12.0

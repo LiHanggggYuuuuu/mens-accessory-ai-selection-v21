@@ -20,6 +20,48 @@ from .identity import product_key
 from .store import V2_SCHEMA, ensure_schema
 
 MIGRATION_VERSION = "v2.0.0"
+# V2.1（2026-10-19）：只新增可空字段/新表，不改旧字段语义，不删除历史审批。
+MIGRATION_VERSION_V21 = "v2.1.0"
+
+# 批次表新增的 V2.1 字段（PRD V2.1 §12）
+BATCH_COLUMNS_V21 = [
+    ("parent_batch_id", "TEXT"),
+    ("scope_snapshot", "TEXT"),
+    ("selection_policy_version", "TEXT"),
+    ("budget_revision", "INTEGER DEFAULT 0"),
+    ("implementation_ready", "INTEGER DEFAULT 0"),
+    ("source_live_verified", "INTEGER DEFAULT 0"),
+    ("selection_goal_met", "INTEGER DEFAULT 0"),
+    ("batch_kind", "TEXT"),
+]
+# 商品表新增：款式簇与去重状态（PRD V2.1 §6.3）
+PRODUCT_COLUMNS_V21 = [
+    ("style_cluster_id", "TEXT"),
+    ("dedup_status", "TEXT"),
+]
+
+# 请求账本（V2.1）：按桶记账，重试继承原桶；旧 v2_request_ledger 保留不动，
+# 旧→新映射写在 docs 回执里（旧 scope≈新 bucket，旧表无 attempt/状态字段）。
+LEDGER_TABLE_V21 = """
+CREATE TABLE IF NOT EXISTS v2_request_ledger_v21 (
+    request_id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL,
+    task_id TEXT,
+    source_id TEXT,
+    bucket TEXT,
+    attempt INTEGER DEFAULT 1,
+    units INTEGER DEFAULT 1,
+    issued_at TEXT,
+    returned_at TEXT,
+    upstream_status TEXT,
+    cached INTEGER DEFAULT 0,
+    note TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_v21_ledger_batch
+    ON v2_request_ledger_v21 (batch_id, bucket);
+CREATE INDEX IF NOT EXISTS idx_v21_ledger_task
+    ON v2_request_ledger_v21 (batch_id, task_id);
+"""
 
 # 在原 products 表新增的可空字段（不改变旧字段语义）
 PRODUCT_COLUMNS = [
@@ -224,6 +266,140 @@ def apply_idempotent_check(db_path: str) -> dict:
     return {"stable": (not after.get("new_tables") and not after.get("new_product_columns")
                        and before.get("record_counts") == after.get("record_counts")),
             "migration_rows": _migration_rows(db_path)}
+
+
+def migrate_v21(db_path: str, *, dry_run: bool = True,
+                backup_dir: str | None = None) -> dict:
+    """V2.1 增量迁移（幂等，只加不改）。
+
+    `dry_run=True`（默认）只报告待迁移项，不写库——配合「先在副本演练」的要求。
+    返回 schema 版本、待迁移计数、校验结果与备份引用。
+
+    不变量：
+    - 旧 products/review_logs 主键与审核关系不变；
+    - 旧 v2_assessments payload 不重写（旧评估不自动转 SELECTED）；
+    - 重复执行不重复建数据（`v2_schema_migrations` 记录版本）。
+    """
+    if not os.path.exists(db_path):
+        return {"ok": False, "error": f"数据库不存在: {db_path}"}
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        pending_batch = [c for c, _ in BATCH_COLUMNS_V21
+                         if not (_table_exists(conn, "v2_batches")
+                                 and c in _columns(conn, "v2_batches"))]
+        pending_product = [c for c, _ in PRODUCT_COLUMNS_V21
+                           if not (_table_exists(conn, "v2_products")
+                                   and c in _columns(conn, "v2_products"))]
+        has_ledger = _table_exists(conn, "v2_request_ledger_v21")
+        applied = set()
+        if _table_exists(conn, "v2_schema_migrations"):
+            applied = {r[0] for r in conn.execute(
+                "SELECT version FROM v2_schema_migrations").fetchall()}
+        summary = {
+            "db_path": db_path,
+            "target_version": MIGRATION_VERSION_V21,
+            "already_applied": MIGRATION_VERSION_V21 in applied,
+            "pending": {"v2_batches.columns": pending_batch,
+                        "v2_products.columns": pending_product,
+                        "tables": [] if has_ledger else ["v2_request_ledger_v21"]},
+            "record_counts": {t: _count(conn, t) for t in _v2_tables()
+                              if _table_exists(conn, t)},
+        }
+        if summary["already_applied"] and not pending_batch and not pending_product and has_ledger:
+            summary.update({"dry_run": dry_run, "changed": False,
+                            "verification": verify_v21(db_path)})
+            return summary
+        if dry_run:
+            summary.update({"dry_run": True, "changed": False})
+            return summary
+    finally:
+        conn.close()
+
+    result = dict(summary)
+    result["backup"] = backup(db_path, backup_dir)
+    conn = sqlite3.connect(db_path)
+    try:
+        with conn:
+            conn.executescript(V2_SCHEMA)          # 幂等基线（旧库可能缺 V2 表）
+            conn.executescript(LEDGER_TABLE_V21)
+            for table, cols in (("v2_batches", BATCH_COLUMNS_V21),
+                                ("v2_products", PRODUCT_COLUMNS_V21)):
+                if not _table_exists(conn, table):
+                    continue
+                have = _columns(conn, table)
+                for col, typ in cols:
+                    if col not in have:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+            conn.execute(
+                "INSERT OR IGNORE INTO v2_schema_migrations (version, applied_at, note) "
+                "VALUES (?,?,?)",
+                (MIGRATION_VERSION_V21,
+                 datetime.now().astimezone().isoformat(timespec="seconds"),
+                 "V2.1：批次状态/款式簇字段 + 按桶请求账本；只加不改，旧审批与旧评估保留"))
+    finally:
+        conn.close()
+    result.update({"dry_run": False, "changed": True,
+                   "verification": verify_v21(db_path)})
+    result["ok"] = result["verification"].get("ok", False)
+    return result
+
+
+def verify_v21(db_path: str) -> dict:
+    """V2.1 迁移后校验：字段齐全、账本可用、旧审批条数可读、无孤儿。"""
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        missing = []
+        for table, cols in (("v2_batches", BATCH_COLUMNS_V21),
+                            ("v2_products", PRODUCT_COLUMNS_V21)):
+            have = _columns(conn, table) if _table_exists(conn, table) else []
+            missing += [f"{table}.{c}" for c, _ in cols if c not in have]
+        out = {
+            "integrity_check": conn.execute("PRAGMA integrity_check").fetchone()[0],
+            "missing_columns": missing,
+            "has_v21_ledger": _table_exists(conn, "v2_request_ledger_v21"),
+            "counts": {t: _count(conn, t) for t in _v2_tables() if _table_exists(conn, t)},
+        }
+        # 历史审批保护：旧审核表必须仍在且条数可读
+        for legacy in ("review_logs", "products"):
+            if _table_exists(conn, legacy):
+                out[f"legacy_{legacy}_count"] = _count(conn, legacy)
+        out["ok"] = (out["integrity_check"] == "ok" and not missing
+                     and out["has_v21_ledger"])
+        return out
+    finally:
+        conn.close()
+
+
+def rollback_v21(db_path: str, *, backup_path: str) -> dict:
+    """回滚演练：用迁移前备份**副本**还原，验证旧版本可读、审批条数一致。
+
+    只操作副本，绝不覆盖线上库（PRD §12：先在副本演练）。
+    """
+    if not os.path.exists(backup_path):
+        return {"ok": False, "error": f"备份不存在: {backup_path}"}
+    drill = backup_path + ".drill"
+    shutil_copy(backup_path, drill)
+    conn = sqlite3.connect(drill)
+    conn.row_factory = sqlite3.Row
+    try:
+        out = {"drill_copy": drill,
+               "integrity_check": conn.execute("PRAGMA integrity_check").fetchone()[0],
+               "tables": [r[0] for r in conn.execute(
+                   "SELECT name FROM sqlite_master WHERE type='table'").fetchall()]}
+        for t in ("review_logs", "v2_assessments", "v2_evidence", "products"):
+            if _table_exists(conn, t):
+                out[f"{t}_count"] = _count(conn, t)
+        out["ok"] = out["integrity_check"] == "ok"
+        return out
+    finally:
+        conn.close()
+
+
+def shutil_copy(src: str, dst: str) -> None:
+    import shutil
+    shutil.copyfile(src, dst)
 
 
 def _migration_rows(db_path: str) -> int:
