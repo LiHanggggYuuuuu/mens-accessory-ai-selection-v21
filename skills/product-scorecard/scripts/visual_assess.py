@@ -13,12 +13,16 @@
   python visual_assess.py --products <候选商品json> [--limit N] [--out <输出json>]
 """
 import argparse
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
 
@@ -68,6 +72,126 @@ QUESTION = (
 # Nit3：风格标签白名单（模型偏离 prompt 时归"其他"，避免入库白名单外词）
 STYLE_WHITELIST = {"美式复古", "极简", "暗黑", "老钱风", "嘻哈", "工装", "日系", "街头潮流", "其他"}
 
+# ---- 图片本地缓存（2026-10-19 实测后加）----
+# 现象：义乌购图片在一轮批量评估的中后段开始成片返回 HTTP 403，几分钟后同 URL 又 200。
+# 定位：不是防盗链（换 Referer 无效也不是必须），是图片 CDN 对突发下载量做限流，
+#      而 vision.py 失败即 sys.exit，被上层记成「视觉缺失」——看起来像模型没评。
+# 对策：① 每张图只下一次，重复评估复用本地文件（下载量降到 1/3）；
+#      ② 403/429/5xx 指数退避重试，别把「一时被限流」写成「拿不到图」。
+BROWSER_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"),
+    "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+}
+SITE_REFERERS = {"yiwugo.com": "https://www.yiwugo.com/"}
+MAX_IMAGE_BYTES = 12 * 1024 * 1024
+DEFAULT_IMAGE_BACKOFF = (2, 6, 15)
+
+
+class ImageFetchError(RuntimeError):
+    """图片下载失败（带 HTTP 码与尝试次数，便于区分「限流」与「没图」）。"""
+
+    def __init__(self, url: str, reason: str, *, code: int | None = None,
+                 attempts: int = 0):
+        super().__init__(f"{reason}（{attempts} 次尝试）")
+        self.url = url
+        self.reason = reason
+        self.code = code
+        self.attempts = attempts
+
+
+def image_cache_dir() -> str:
+    """默认缓存目录：仓库内 data/cache/visual_images（可用 VISUAL_IMAGE_CACHE 覆盖）。"""
+    env = os.environ.get("VISUAL_IMAGE_CACHE")
+    if env:
+        return env
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.abspath(os.path.join(here, "..", "..", "..", ".."))
+    return os.path.join(root, "data", "cache", "visual_images")
+
+
+def _is_remote(url: str) -> bool:
+    return url.lower().startswith(("http://", "https://"))
+
+
+def _referer_for(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.netloc or "").lower()
+    for suffix, ref in SITE_REFERERS.items():
+        if host == suffix or host.endswith("." + suffix):
+            return ref
+    return f"{parsed.scheme}://{parsed.netloc}/"
+
+
+def _ext_for(content_type: str, url: str) -> str:
+    mapping = {"image/jpeg": ".jpg", "image/jpg": ".jpg", "image/png": ".png",
+               "image/webp": ".webp", "image/gif": ".gif", "image/bmp": ".bmp"}
+    if content_type in mapping:
+        return mapping[content_type]
+    guess = os.path.splitext(urllib.parse.urlparse(url).path)[1].lower()
+    return guess if guess in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"} else ".jpg"
+
+
+def _download_bytes(url: str, *, timeout: float) -> tuple[bytes, str]:
+    req = urllib.request.Request(url, headers={**BROWSER_HEADERS,
+                                              "Referer": _referer_for(url)})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        data = resp.read(MAX_IMAGE_BYTES + 1)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError(f"图片超过 {MAX_IMAGE_BYTES} 字节上限")
+    if not data:
+        raise ValueError("空响应")
+    return data, ctype
+
+
+def localize_image(url: str, *, cache_dir: str | None = None, timeout: float = 30,
+                   backoff: tuple = DEFAULT_IMAGE_BACKOFF) -> str:
+    """远程图 → 本地缓存路径；本地路径原样返回。
+
+    缓存键是 URL 的 sha1，同一张图跨轮次/跨批次只下载一次。
+    失败抛 ImageFetchError，**不返回空路径**（上层必须显式处理缺失）。
+    """
+    if not _is_remote(url):
+        return url
+    cdir = cache_dir or image_cache_dir()
+    key = hashlib.sha1(url.encode("utf-8")).hexdigest()[:20]
+    for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"):
+        cached = os.path.join(cdir, key + ext)
+        if os.path.exists(cached) and os.path.getsize(cached) > 0:
+            return cached
+
+    os.makedirs(cdir, exist_ok=True)
+    last: ImageFetchError | None = None
+    for attempt in range(len(backoff) + 1):
+        if attempt:
+            time.sleep(backoff[attempt - 1])
+        try:
+            data, ctype = _download_bytes(url, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            last = ImageFetchError(url, f"图片 HTTP {exc.code}", code=exc.code,
+                                   attempts=attempt + 1)
+            continue
+        except Exception as exc:  # noqa: BLE001
+            last = ImageFetchError(url, f"图片下载异常 {type(exc).__name__}: {exc}",
+                                   attempts=attempt + 1)
+            continue
+        if not data:
+            last = ImageFetchError(url, "图片响应为空", attempts=attempt + 1)
+            continue
+        if ctype and not ctype.startswith("image/") and ctype != "application/octet-stream":
+            last = ImageFetchError(url, f"非图片响应 Content-Type={ctype}",
+                                   attempts=attempt + 1)
+            continue
+        target = os.path.join(cdir, key + _ext_for(ctype, url))
+        tmp = target + ".part"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, target)          # 原子落盘：半截文件不会被当成缓存命中
+        return target
+    raise last or ImageFetchError(url, "图片下载失败", attempts=len(backoff) + 1)
+
 
 def parse_vision_output(text: str) -> dict:
     """解析视觉模型返回，容错 markdown 代码块包裹"""
@@ -95,7 +219,7 @@ def clamp_int(v, lo=0, hi=8):
         return 0
 
 
-def assess_one(product: dict) -> dict:
+def assess_one(product: dict, *, cache_dir: str | None = None) -> dict:
     """评估单个商品，返回视觉评估结果（失败返回 missing 标注）"""
     name = product.get("product_name", "未知商品")
     url = product.get("image_url")
@@ -105,6 +229,17 @@ def assess_one(product: dict) -> dict:
         base["status"] = "missing"
         base["reason"] = "无商品图片"
         return base
+
+    # 先本地化：远程图只下一次（同图重复评估命中缓存），下载失败如实标原因
+    if _is_remote(url):
+        try:
+            url = localize_image(url, cache_dir=cache_dir)
+        except ImageFetchError as exc:
+            base["status"] = "missing"
+            base["reason"] = f"{exc.reason}（{exc.attempts} 次尝试）"
+            base["reason_code"] = ("IMAGE_RATE_LIMITED" if exc.code in (403, 429)
+                                   else "IMAGE_FETCH_FAILED")
+            return base
 
     # Nit1：网络抖动类失败重试 1 次（保守档兜底，重试只改善韧性）
     proc = None
@@ -164,7 +299,7 @@ def assess_one(product: dict) -> dict:
 
 
 def assess_stable(product: dict, *, repeats: int = 3, interval: float = 3.0,
-                  threshold: int = 12) -> dict:
+                  threshold: int = 12, cache_dir: str | None = None) -> dict:
     """N 次重复评估取中位数（稳定性优先）。
 
     为什么需要（2026-10-19 实测）：同一张图连续两次评估，49 件共同商品里 42 件分数不同，
@@ -190,7 +325,7 @@ def assess_stable(product: dict, *, repeats: int = 3, interval: float = 3.0,
     for i in range(reps):
         if i and interval:
             time.sleep(interval)
-        samples.append(assess_one(product))
+        samples.append(assess_one(product, cache_dir=cache_dir))
 
     ok = [s for s in samples if s.get("status") == "ok" and s.get("visual_score") is not None]
     if not ok:
