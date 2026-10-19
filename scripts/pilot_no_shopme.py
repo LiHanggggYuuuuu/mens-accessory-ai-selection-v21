@@ -167,6 +167,13 @@ def fetch_detail(session, it: dict) -> dict:
     rec.update({k: detail[k] for k in
                 ("image_urls", "price_low", "price_high", "start_num", "spec", "material",
                  "sku_count", "sku_stock", "availability", "sell_counts", "detail_observed_at")})
+    av = dict(rec.get("availability") or {})
+    if not av.get("tier"):
+        av["tier"] = yiwugo.availability_tier(
+            state=av.get("state") or yiwugo.AVAIL_UNKNOWN,
+            sku_count=int(rec.get("sku_count") or 0),
+            sku_stock=int(rec.get("sku_stock") or 0))
+        rec["availability"] = av
     if detail.get("image_url"):
         rec["image_url"] = detail["image_url"]
         rec["price"] = detail.get("price_low")
@@ -296,6 +303,7 @@ def evaluate_sub(sub: str, candidates: list, cfg: dict, store: Store, reg) -> di
             "style_tag": vis.get("style_tag"),
             "availability": res.get("availability_status"),
             "availability_reason": res.get("availability_reason"),
+            "availability_tier": (it.get("availability") or {}).get("tier"),
             "selection_status": res.get("selection_status"),
             "selection_reason": res.get("selection_reason"),
             "qualified_pending_availability": res.get("qualified_pending_availability"),
@@ -359,6 +367,13 @@ def evaluate_sub(sub: str, candidates: list, cfg: dict, store: Store, reg) -> di
             "visual_borderline": sum(1 for r in rows if r.get("visual_unstable")),
             "availability_available": sum(1 for r in rows
                                           if r["availability"] == selection.AVAIL_AVAILABLE),
+            "availability_in_stock": sum(1 for r in rows
+                                         if r.get("availability_tier") == yiwugo.TIER_IN_STOCK),
+            "availability_no_stock_field": sum(
+                1 for r in rows
+                if r.get("availability_tier") == yiwugo.TIER_ON_SALE_NO_STOCK_FIELD),
+            "availability_out_of_stock": sum(
+                1 for r in rows if r.get("availability_tier") == yiwugo.TIER_OUT_OF_STOCK),
             "unique_styles": len({r["style_cluster"] for r in rows if r["style_cluster"]}),
             "selected": len(selected),
             "pending_availability": len(pending),
@@ -426,6 +441,14 @@ def render_report(result: dict, meta: dict) -> str:
                  f"合计合格款 **{result['total_selected']}** 个。")
     lines.append(f"- 缺口：**{10 - len(met)} 类**未达标；未达标原因见下表最后一列。")
     lines.append("- 口径：选款合格 ≠ 货源已确认 ≠ 可采购（本批未做采购审批，`purchase_ready` 恒为 0）。")
+    tier_sum = {k: sum(r["funnel"].get(k, 0) for r in result["categories"])
+                for k in ("availability_in_stock", "availability_no_stock_field",
+                          "availability_out_of_stock")}
+    if any(tier_sum.values()):
+        lines.append(f"- 可售证据分级：有库存 **{tier_sum['availability_in_stock']}** 件、"
+                     f"在售但无 SKU 节点（库存不可得） **{tier_sum['availability_no_stock_field']}** 件、"
+                     f"有 SKU 但库存为 0 **{tier_sum['availability_out_of_stock']}** 件"
+                     "（第三类才算「没货」，第二类只是「拿不到」）")
     border = [(r["subcategory"], p) for r in result["categories"] for p in r["products"]
               if p.get("visual_unstable")]
     if border:
@@ -521,6 +544,9 @@ def render_report(result: dict, meta: dict) -> str:
     lines.append("- 合格款 = 视觉 ≥12/20、标题属目标小类、非服装、非明确女款、"
                  "7 天内有商品级可售字段（sellflag/canshow/库存）、同款只计 1 款。")
     lines.append("- 义乌购 `numfound` 只是检索命中数，不当市场供给或销量；`sellCounts` 时间窗未知，未参与判断。")
+    lines.append("- 可售证据分三级：`IN_STOCK`（有 SKU 且有库存）／`ON_SALE_NO_STOCK_FIELD`"
+                 "（在售字段齐全但无 SKU 节点，库存不可得）／`OUT_OF_STOCK`（有 SKU 但库存 0）。"
+                 "选款只认 `IN_STOCK`，另两级均进复核，不按「没货」处理。")
     lines.append("- 视觉评估为模型判断（Qwen-VL），只评设计/质感/尺码可见性，"
                  "**不含客群匹配**；客群仅按标题确定性规则初筛。")
     lines.append(f"- 视觉额度是「件/批」（`visual_call_limit`），本批每类最多 "

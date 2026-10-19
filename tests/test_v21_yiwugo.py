@@ -259,6 +259,40 @@ class TestDetail(unittest.TestCase):
         with self.assertRaises(yiwugo.YiwugoError):
             yiwugo.parse_detail({"code": "1", "content": {}})
 
+    def test_无SKU节点时标注库存不可得而非没货(self):
+        """实测 28% 商品详情无 SKU 节点：库存根本拿不到，不能算「没货」。"""
+        payload = {
+            "code": "1",
+            "content": {**DETAIL_OK["content"],
+                        "detail": {**DETAIL_OK["content"]["detail"],
+                                   "productPropertySkuBoList": []}},
+        }
+        av = yiwugo.parse_detail(payload)["availability"]
+        self.assertEqual(av["state"], yiwugo.AVAIL_UNKNOWN)
+        self.assertEqual(av["tier"], yiwugo.TIER_ON_SALE_NO_STOCK_FIELD)
+        self.assertIn("库存不可得", av["reason"])
+
+    def test_有SKU但库存0才算没货(self):
+        payload = {
+            "code": "1",
+            "content": {**DETAIL_OK["content"],
+                        "detail": {**DETAIL_OK["content"]["detail"],
+                                   "productPropertySkuBoList": [
+                                       {"price": 150, "stock": 0, "propertyValues": "银色"}]}},
+        }
+        av = yiwugo.parse_detail(payload)["availability"]
+        self.assertEqual(av["state"], yiwugo.AVAIL_UNKNOWN)
+        self.assertEqual(av["tier"], yiwugo.TIER_OUT_OF_STOCK)
+
+    def test_有库存时分级为IN_STOCK(self):
+        av = yiwugo.parse_detail(DETAIL_OK)["availability"]
+        self.assertEqual(av["tier"], yiwugo.TIER_IN_STOCK)
+
+    def test_不可购买分级为BLOCKED(self):
+        payload = {"code": "1", "content": {**DETAIL_OK["content"], "banShop": True}}
+        av = yiwugo.parse_detail(payload)["availability"]
+        self.assertEqual(av["tier"], yiwugo.TIER_BLOCKED)
+
 
 class TestCategoryKeywords(unittest.TestCase):
     def test_不再把戒指截成戒(self):

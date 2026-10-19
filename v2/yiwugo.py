@@ -63,6 +63,29 @@ AVAIL_AVAILABLE = "AVAILABLE"
 AVAIL_UNAVAILABLE = "UNAVAILABLE"
 AVAIL_UNKNOWN = "UNKNOWN"
 
+# 可售证据分级（2026-10-19 实测：28% 商品详情**没有 SKU 节点**，库存根本拿不到）
+# 目的：把「有 SKU 但库存 0」（真无货）与「没有 SKU 节点」（库存不可得）分开，
+#      不能让「拿不到」被读成「没货」，也不能让「上架在售」被读成「有货」。
+TIER_IN_STOCK = "IN_STOCK"
+TIER_OUT_OF_STOCK = "OUT_OF_STOCK"
+TIER_ON_SALE_NO_STOCK_FIELD = "ON_SALE_NO_STOCK_FIELD"
+TIER_BLOCKED = "BLOCKED"
+TIER_UNKNOWN = "UNKNOWN"
+
+
+def availability_tier(*, state: str, sku_count: int, sku_stock: int) -> str:
+    """按「状态 + SKU 节点是否可得」判定证据等级（只描述证据强度，不改状态语义）。"""
+    if state == AVAIL_AVAILABLE:
+        return TIER_IN_STOCK
+    if state == AVAIL_UNAVAILABLE:
+        return TIER_BLOCKED
+    if sku_count <= 0:
+        # 在售字段齐全但没有 SKU 节点 —— 平台没给库存，不能推断为有货或无货
+        return TIER_ON_SALE_NO_STOCK_FIELD
+    if sku_stock <= 0:
+        return TIER_OUT_OF_STOCK          # 有 SKU 节点且库存为 0：平台明确没货
+    return TIER_UNKNOWN                   # 有库存但缺在售字段：证据不闭合
+
 
 class YiwugoError(RuntimeError):
     """带错误分类的采集失败；调用方据此区分「网络/风控/解析/空」。"""
@@ -376,7 +399,8 @@ def parse_detail(payload: dict) -> dict:
     except (TypeError, ValueError):
         start_number = None
 
-    availability = availability_from_detail(content, sku_stock=sku_stock)
+    availability = availability_from_detail(content, sku_stock=sku_stock,
+                                            sku_count=len(skus))
     return {
         "product_id": product_id,
         "product_key": f"yiwugo:{product_id}",
@@ -410,11 +434,15 @@ def parse_detail(payload: dict) -> dict:
     }
 
 
-def availability_from_detail(content: dict, *, sku_stock: int) -> dict:
+def availability_from_detail(content: dict, *, sku_stock: int,
+                             sku_count: int | None = None) -> dict:
     """按平台字段判定可售；证据不足时 UNKNOWN（不拿 HTTP 200 充数）。
 
     实测字段：content.sellflag / content.canshow / content.notBuy / content.banShop，
     productDetailVO.sellFlag / goodsflag。仅当全部为「在售」且存在库存时判 AVAILABLE。
+
+    `sku_count` 用于区分「有 SKU 但库存 0」（真无货）与「没有 SKU 节点」（库存不可得），
+    结果写进 `tier`，不改变 `state` 语义（下游判定保持兼容）。
     """
     evidence = {
         "sellflag": content.get("sellflag"),
@@ -426,24 +454,34 @@ def availability_from_detail(content: dict, *, sku_stock: int) -> dict:
         "goodsflag": (content.get("detail") or {}).get("productDetailVO", {}).get("goodsflag")
         if isinstance(content.get("detail"), dict) else None,
         "sku_stock": sku_stock,
+        "sku_count": sku_count,
     }
+
+    def _out(state: str, reason: str) -> dict:
+        return {"state": state, "reason": reason, "evidence": evidence,
+                "tier": availability_tier(state=state,
+                                          sku_count=int(sku_count or 0),
+                                          sku_stock=sku_stock),
+                "method": "PLATFORM_DETAIL"}
+
     blocked = (str(evidence["notBuy"] or "0") not in ("0", "False", "false")
                or bool(evidence["banShop"]))
     if blocked:
-        return {"state": AVAIL_UNAVAILABLE, "reason": "平台字段标记不可购买/店铺受限",
-                "evidence": evidence, "method": "PLATFORM_DETAIL"}
+        return _out(AVAIL_UNAVAILABLE, "平台字段标记不可购买/店铺受限")
     on_sale_flag = str(evidence["sellflag"] or evidence["sellFlag"] or "")
     can_show = evidence["canshow"]
     if on_sale_flag == "1" and can_show is True and sku_stock > 0:
-        return {"state": AVAIL_AVAILABLE,
-                "reason": f"平台详情 sellflag=1、canshow=true、SKU 库存 {sku_stock}",
-                "evidence": evidence, "method": "PLATFORM_DETAIL"}
+        return _out(AVAIL_AVAILABLE,
+                    f"平台详情 sellflag=1、canshow=true、SKU 库存 {sku_stock}")
     if on_sale_flag in ("", "None") or can_show is None:
-        return {"state": AVAIL_UNKNOWN, "reason": "详情缺少可售字段",
-                "evidence": evidence, "method": "PLATFORM_DETAIL"}
-    return {"state": AVAIL_UNKNOWN,
-            "reason": f"可售字段未同时满足在售条件（sellflag={on_sale_flag}, canshow={can_show}, stock={sku_stock}）",
-            "evidence": evidence, "method": "PLATFORM_DETAIL"}
+        return _out(AVAIL_UNKNOWN, "详情缺少可售字段")
+    if not sku_count:
+        return _out(AVAIL_UNKNOWN,
+                    f"在售字段齐全（sellflag={on_sale_flag}, canshow={can_show}），"
+                    "但详情无 SKU 节点，库存不可得")
+    return _out(AVAIL_UNKNOWN,
+                f"可售字段未同时满足在售条件（sellflag={on_sale_flag}, "
+                f"canshow={can_show}, stock={sku_stock}）")
 
 
 def detail(session, product_id: str, *, csrf: str | None = None) -> dict:
