@@ -465,6 +465,15 @@ def render_report(result: dict, meta: dict) -> str:
     if repeats > 1:
         lines.append(f"- 视觉判定：每件重复 {repeats} 次取**中位数**（单次评分 σ≈2.3，"
                      "不重复会把噪声当结论）")
+    br = meta.get("borderline_reassess")
+    if br:
+        lo, hi = br.get("range", [11, 13])
+        lines.append(f"- 边界件补评：视觉分 {lo}–{hi} 的 **{br['items']} 件**"
+                     f"在原 3 次样本上各补 {br['extra_per_item']} 次，合并 {br['repeats']} 次取中位"
+                     f"（补评调用 {br['calls']} 次，失败 {len(br.get('failed_calls') or [])} 次；"
+                     f"图片走本地缓存，未新增下载；件数不变故不占新额度）")
+        lines.append("- 只对边界区间补评，其余件沿用原分 —— 这是**定向降噪**，"
+                     "不代表全样本都达到了 5 次证据强度")
     lines.extend(["", "## 1. 结论", ""])
     total_subs = len(result["categories"])
     met = [r for r in result["categories"] if r["funnel"]["selected"] >= TARGET]
