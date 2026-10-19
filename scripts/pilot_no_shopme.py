@@ -1,0 +1,589 @@
+# -*- coding: utf-8 -*-
+"""10 小类试点：不依赖 Shopme 的义乌购商品级选品验收（PRD 补充 §5）。
+
+范围与纪律
+----------
+- 只采**真实观测**（义乌购站内搜索 + 详情），fixture 不参与结果；
+- 独立数据库/缓存/报告目录：`data/pilot_no_shopme/`，不读写生产库；
+- 每小类目标 3 个**不同合格款式**（视觉 ≥12/20、品类匹配、非服装、非明确女款、
+  7 天内有商品级可售证据、同款只计 1 款）；
+- 只报漏斗与缺口，不因未达标而降低门槛，也不把「没抓到」写成「没有货」。
+
+用法：
+    python scripts/pilot_no_shopme.py                 # 全量 10 类
+    python scripts/pilot_no_shopme.py --only 耳夹,裤链
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import sys
+import time
+from datetime import datetime
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, BASE_DIR)
+sys.path.insert(0, os.path.join(BASE_DIR, "skills", "product-scorecard", "scripts"))
+
+from v2 import browser_check, config_v2, identity, selection, taxonomy, visual, yiwugo  # noqa: E402
+from v2.categories import load_registry  # noqa: E402
+from v2.store import Store  # noqa: E402
+
+PILOT_ROOT = os.path.join(BASE_DIR, "data", "pilot_no_shopme")
+# 产物隔离：PILOT_OUT_TAG 非空时，raw/reports/db 全部落到该标记的子路径，
+# 正式跑（run2）与补充采样（如 widen）互不覆盖。
+OUT_TAG = os.environ.get("PILOT_OUT_TAG", "").strip()
+
+DB_PATH = (os.path.join(PILOT_ROOT, "db", f"pilot_{OUT_TAG}.db") if OUT_TAG
+           else os.path.join(PILOT_ROOT, "db", "pilot.db"))
+RAW_DIR = os.path.join(PILOT_ROOT, "raw", OUT_TAG) if OUT_TAG else os.path.join(PILOT_ROOT, "raw")
+REPORT_DIR = (os.path.join(PILOT_ROOT, "reports", OUT_TAG) if OUT_TAG
+              else os.path.join(PILOT_ROOT, "reports"))
+CACHE_DIR = os.path.join(PILOT_ROOT, "cache")
+
+BATCH_ID = "PILOT_NO_SHOPME_20261019"
+TARGET = 3
+# 运行标记：run1 因视觉额度浪费 + 瞬时失败被判定不可用（产物已备份），run2 起带重试
+RUN_TAG = os.environ.get("PILOT_RUN_TAG", "run2")
+
+# (小类, 期望大类, 搜索词序列)；大类用于核对分类口径，不改分类池
+PILOT_SUBS = [
+    ("贝雷帽", "头饰", ["贝雷帽 男", "贝雷帽"]),
+    ("耳夹", "耳饰", ["耳夹 男", "耳夹"]),
+    ("毛衣链", "颈饰", ["毛衣链 男", "毛衣链"]),
+    ("护腕", "腕饰", ["护腕 男", "运动护腕"]),
+    ("开口戒", "指饰", ["开口戒 男", "开口戒指"]),
+    ("裤链", "腰饰", ["裤链 男", "金属裤链"]),
+    ("潮袜", "脚部", ["潮袜 男", "中筒袜 男"]),
+    ("肩章", "服饰小物", ["肩章 男", "肩章"]),
+    ("屁帘", "挂饰", ["屁帘 男", "屁帘"]),
+    ("bandana", "颈巾方巾", ["bandana 男", "bandana"]),
+]
+
+MAX_DETAIL_PER_SUB = int(os.environ.get("PILOT_DETAIL_PER_SUB", 6))   # 与视觉额度对齐，避免「查了详情却无视觉额度」
+MAX_VISUAL_PER_SUB = int(os.environ.get("PILOT_VISUAL_PER_SUB", 6))   # 每类最多 6 件进视觉（额度是「件/批」）
+SEARCH_PAGES = 2
+DETAIL_INTERVAL = 0.8
+# 视觉调用是**瞬时性**失败（实测同一张图重试即成功），必须重试：
+# 不重试会把「调用失败」误记成「视觉不达标」，直接压低合格款数。
+VISUAL_RETRY_BACKOFF = (5, 15)   # 第 2、3 次尝试前的等待秒数（共最多 3 次尝试）
+
+
+def _now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _log(msg: str) -> None:
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+def _dump(path: str, payload) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+
+
+MALE_MARKERS = ("男款", "男士", "男生", "男装", "男", "男友", "潮男", "unisex", "中性")
+REJECT_WORDS = ("情侣", "学生", "韩版", "女款", "女士", "女")
+
+
+def audience_flags(title: str) -> tuple[bool, bool]:
+    """返回 (female_only, needs_review)。
+
+    只按标题做确定性判断：出现女性词且无男性标记 → 明确女款；
+    出现拒绝词（情侣/学生/韩版）→ 需店主复核（不直接判死）。
+    """
+    t = (title or "").lower()
+    male = any(m.lower() in t for m in MALE_MARKERS)
+    female_words = ("女款", "女士", "女性", "女生", "女")
+    female = any(w in title for w in female_words)
+    female_only = female and not male
+    needs_review = any(w in t for w in (r.lower() for r in REJECT_WORDS[:3]))
+    return female_only, needs_review
+
+
+def collect_sub(session, sub: str, keywords: list) -> dict:
+    """抓取并筛选该小类的候选（只保留标题确实属于目标小类的商品）。"""
+    raw_items: dict = {}
+    queries = []
+    for kw in keywords:
+        if len(raw_items) >= MAX_DETAIL_PER_SUB * 3:
+            break
+        try:
+            res = yiwugo.search(session, kw, pages=SEARCH_PAGES, page_size=60,
+                                interval=3.0, start_page=1)
+        except yiwugo.YiwugoError as exc:
+            queries.append({"query": kw, "status": "FAILED", "code": exc.code,
+                            "message": exc.message})
+            continue
+        _dump(os.path.join(RAW_DIR, f"{sub}__{kw.replace(' ', '_')}.json"), res)
+        queries.append({"query": kw, "status": res["status"], "unique": res["unique_count"],
+                        "numfound": (res["pages"] or [{}])[0].get("numfound"),
+                        "errors": res["errors"]})
+        for it in res["items"]:
+            raw_items.setdefault(it["product_id"], it)
+        if sum(1 for it in raw_items.values()
+               if taxonomy.classify_subcategory(it["title"])[0] == sub) >= MAX_DETAIL_PER_SUB * 2:
+            break
+
+    matched, rejected = [], {"apparel": 0, "other_category": 0, "female_only": 0,
+                             "no_image": 0}
+    for it in raw_items.values():
+        sid, _kw = taxonomy.classify_subcategory(it["title"])
+        if taxonomy.is_apparel(it["title"]):
+            rejected["apparel"] += 1
+            continue
+        if sid != sub:
+            rejected["other_category"] += 1
+            continue
+        female_only, needs_review = audience_flags(it["title"])
+        if female_only:
+            rejected["female_only"] += 1
+            continue
+        if not it.get("image_url"):
+            rejected["no_image"] += 1
+            continue
+        it = dict(it)
+        it["audience_needs_review"] = needs_review
+        matched.append(it)
+    return {"sub": sub, "raw": len(raw_items), "matched": matched,
+            "rejected": rejected, "queries": queries}
+
+
+def fetch_detail(session, it: dict) -> dict:
+    rec = dict(it)
+    try:
+        detail = yiwugo.detail(session, it["product_id"])
+    except yiwugo.YiwugoError as exc:
+        rec["detail_error"] = {"code": exc.code, "message": exc.message}
+        rec["availability"] = {"state": yiwugo.AVAIL_UNKNOWN, "reason": f"详情失败: {exc.code}"}
+        return rec
+    rec.update({k: detail[k] for k in
+                ("image_urls", "price_low", "price_high", "start_num", "spec", "material",
+                 "sku_count", "sku_stock", "availability", "sell_counts", "detail_observed_at")})
+    if detail.get("image_url"):
+        rec["image_url"] = detail["image_url"]
+        rec["price"] = detail.get("price_low")
+    return rec
+
+
+VISUAL_STATS = {"items": 0, "attempts": 0, "recovered": 0}
+
+
+def _assess_once(it: dict):
+    import visual_assess  # noqa: E402  skills/product-scorecard/scripts
+    return visual_assess.assess_one({"product_name": it["title"],
+                                     "image_url": it["image_url"]})
+
+
+def assess_visual(items: list, cfg: dict) -> dict:
+    """按小类上限评估；瞬时失败重试，仍失败如实记 missing 并保留原因。
+
+    额度口径：`visual_call_limit` 是「件/批」，同一件重试不额外占额度。
+    """
+    limit = min(MAX_VISUAL_PER_SUB, int(cfg.get("visual_call_limit", 60)))
+    out = {}
+    for it in items[:limit]:
+        r, attempts = None, 0
+        for wait in (0,) + VISUAL_RETRY_BACKOFF:
+            if wait:
+                time.sleep(wait)
+            attempts += 1
+            VISUAL_STATS["attempts"] += 1
+            r = _assess_once(it)
+            if r.get("status") == "ok":
+                if attempts > 1:
+                    VISUAL_STATS["recovered"] += 1
+                break
+        VISUAL_STATS["items"] += 1
+        r = dict(r or {"status": "missing", "reason": "未返回结果"})
+        r["attempts"] = attempts
+        out[it["product_key"]] = r
+        _log(f"    visual {it['product_id']} -> {r.get('status')} "
+             f"{r.get('visual_score', '-')} (尝试 {attempts}) "
+             f"{'' if r.get('status') == 'ok' else r.get('reason', '')[:60]}")
+    return out
+
+
+def evaluate_sub(sub: str, candidates: list, cfg: dict, store: Store, reg) -> dict:
+    session = yiwugo.new_session()
+    detailed = []
+    for i, it in enumerate(candidates[:MAX_DETAIL_PER_SUB]):
+        if i:
+            time.sleep(DETAIL_INTERVAL)
+        detailed.append(fetch_detail(session, it))
+        _dump(os.path.join(RAW_DIR, f"{sub}__detail__{it['product_id']}.json"),
+              detailed[-1])
+
+    visual_map = assess_visual(detailed, cfg)
+
+    rows, evidence_rows = [], []
+    for it in detailed:
+        pk = it["product_key"]
+        in_budget = pk in visual_map
+        vis = visual_map.get(pk) or {"status": "missing", "reason": "未进入视觉额度（超出每类上限）"}
+        av = it.get("availability") or {"state": yiwugo.AVAIL_UNKNOWN, "reason": "无详情"}
+        ts = it.get("detail_observed_at") or it["observed_at"]
+        evidence = [{
+            "evidence_id": f"EV-PILOT-{pk}-{ts}",
+            "product_key": pk, "subcategory_id": sub, "field": "availability",
+            "value": {"state": av["state"], "reason": av.get("reason", ""),
+                      "method": av.get("method", "PLATFORM_DETAIL"),
+                      "detail_evidence": av.get("evidence", {})},
+            "kind": "API_OBSERVED", "source_id": "yiwugo", "captured_at": ts,
+            "reference": it.get("product_url", ""),
+        }, {
+            "evidence_id": f"EV-PILOT-LINK-{pk}-{ts}",
+            "product_key": pk, "subcategory_id": sub, "field": "link_state",
+            "value": {"state": "VALID" if av["state"] == yiwugo.AVAIL_AVAILABLE else "REQUIRES_REVIEW",
+                      "reason": av.get("reason", ""), "method": "PLATFORM_DETAIL"},
+            "kind": "API_OBSERVED", "source_id": "yiwugo", "captured_at": ts,
+            "reference": it.get("product_url", ""),
+        }]
+        evidence_rows.extend(evidence)
+
+        product = {
+            "product_key": pk, "platform": "yiwugo", "title": it["title"],
+            "subcategory_id": sub,
+            # 来源未声明类目：标题匹配 + 以该类为检索目标 → QUERY_TARGET（不冒充 CONFIRMED）
+            "classification_status": "QUERY_TARGET",
+            "image_url": it.get("image_url"),
+            "audience_female_only": False,      # 已在 collect_sub 硬剔除
+            "audience_needs_review": it.get("audience_needs_review", False),
+            "is_apparel": False,
+            "visual": {"status": "ok" if vis.get("status") == "ok" else "missing",
+                       "visual_score": vis.get("visual_score"),
+                       "style_tag": vis.get("style_tag")},
+            "dedup_status": identity.DEDUP_UNIQUE,
+            "observed_at": it.get("observed_at"),
+        }
+        res = selection.evaluate_selection(product, evidence, cfg, reg=reg)
+        rows.append({
+            "product_key": pk, "product_id": it["product_id"], "title": it["title"],
+            "image_url": it.get("image_url"), "product_url": it.get("product_url"),
+            "price_low": it.get("price_low"), "price_high": it.get("price_high"),
+            "start_num": it.get("start_num"), "sku_stock": it.get("sku_stock"),
+            "spec": it.get("spec"), "material": it.get("material"),
+            "visual_score": res.get("visual_score"), "visual_status": vis.get("status"),
+            "visual_reason": vis.get("reason"), "visual_attempts": vis.get("attempts", 0),
+            "visual_in_budget": in_budget,
+            "style_tag": vis.get("style_tag"),
+            "availability": res.get("availability_status"),
+            "availability_reason": res.get("availability_reason"),
+            "selection_status": res.get("selection_status"),
+            "selection_reason": res.get("selection_reason"),
+            "qualified_pending_availability": res.get("qualified_pending_availability"),
+            "rule_results": res.get("rule_results"),
+            "style_cluster": identity.style_cluster_key(it["title"], it.get("image_url")),
+            "observed_at": it.get("observed_at"),
+        })
+
+    # 款式去重：同簇只让第一件计为合格款
+    seen_clusters = set()
+    for r in rows:
+        cid = r["style_cluster"]
+        r["style_representative"] = True
+        if cid and cid in seen_clusters:
+            r["style_representative"] = False
+            r["dedup_note"] = "与已计款式同簇（颜色/尺码/重复链接），不重复计数"
+            if r["selection_status"] == selection.SELECTED:
+                r["selection_status"] = "SELECTED_DUPLICATE_CLUSTER"
+        elif cid:
+            seen_clusters.add(cid)
+
+    # 落库（独立 DB）
+    from v2.identity import Observation
+
+    obs = [Observation(source_id="yiwugo", platform="yiwugo",
+                       platform_product_id=r["product_id"], product_url=r["product_url"],
+                       title=r["title"],
+                       price_raw=str(r["price_low"] if r["price_low"] is not None else ""),
+                       image_urls=[r["image_url"]] if r["image_url"] else [],
+                       primary_subcategory_id=sub,
+                       classification_status="QUERY_TARGET",
+                       observed_at=r["observed_at"], batch_id=BATCH_ID,
+                       raw_ref=f"raw/{sub}__detail__{r['product_id']}.json",
+                       extras={"shop_name": "", "moq": r["start_num"],
+                               "spec": r["spec"], "material": r["material"],
+                               "price_high_reported": r["price_high"]})
+            for r in rows]
+    dedup = identity.dedupe(obs)
+    store.upsert_products(BATCH_ID, dedup.groups)
+    store.insert_observations(BATCH_ID, dedup.groups)
+    store.insert_evidence(BATCH_ID, evidence_rows)
+    for i, r in enumerate(rows):
+        store.save_assessment(BATCH_ID, r["product_key"], 1, r)
+
+    selected = [r for r in rows if r["selection_status"] == selection.SELECTED
+                and r["style_representative"]]
+    pending = [r for r in rows if r.get("qualified_pending_availability")]
+    research = [r for r in rows if (r["visual_score"] or 0) >= cfg.get("research_min_visual", 8)
+                and (r["visual_score"] or 0) < cfg.get("selection_min_visual", 12)]
+    return {
+        "subcategory": sub,
+        "funnel": {
+            "raw_unique": None,   # 由调用方填入
+            "detail_checked": len(rows),
+            "visual_ok": sum(1 for r in rows if r["visual_status"] == "ok"),
+            "visual_in_budget": sum(1 for r in rows if r.get("visual_in_budget")),
+            "visual_missing_transient": sum(1 for r in rows if r.get("visual_in_budget")
+                                            and r["visual_status"] != "ok"),
+            "visual_not_assessed": sum(1 for r in rows if not r.get("visual_in_budget")),
+            "visual_pass_12": sum(1 for r in rows if (r["visual_score"] or 0) >= 12),
+            "availability_available": sum(1 for r in rows
+                                          if r["availability"] == selection.AVAIL_AVAILABLE),
+            "unique_styles": len({r["style_cluster"] for r in rows if r["style_cluster"]}),
+            "selected": len(selected),
+            "pending_availability": len(pending),
+            "research_only": len(research),
+        },
+        "selected": selected,
+        "products": rows,
+    }
+
+
+def diagnose_blocker(f: dict, target: int = TARGET) -> str:
+    """未达标原因：把每一道没过的闸门都列出来，不只报第一个。
+
+    区分「视觉没评」与「视觉评了不达标」——前者是额度/失败，不能当不合格证据。
+    """
+    if f.get("selected", 0) >= target:
+        return ""
+    if f.get("matched", 0) == 0:
+        return "站内搜索无该小类的男款供给（标题匹配 0）"
+    limits = []
+    if f.get("detail_checked", 0) < target:
+        limits.append(f"详情仅核验 {f['detail_checked']} 件")
+    if f.get("availability_available", 0) < target:
+        limits.append(f"可售字段可用仅 {f['availability_available']}/{f['detail_checked']} 件")
+    if f.get("visual_pass_12", 0) < target:
+        limits.append(f"视觉≥12 仅 {f['visual_pass_12']} 件（已评 {f.get('visual_ok', 0)}）")
+    if f.get("unique_styles", 0) < target:
+        limits.append(f"不同款式仅 {f['unique_styles']} 个")
+    text = "；".join(limits) if limits else "达标款式不足目标数"
+    missed = (f.get("visual_missing_transient", 0) or 0) + (f.get("visual_not_assessed", 0) or 0)
+    if missed:
+        text += (f"（视觉：调用失败 {f.get('visual_missing_transient', 0)} 件、"
+                 f"超额度未评 {f.get('visual_not_assessed', 0)} 件）")
+    return text
+
+
+def render_report(result: dict, meta: dict) -> str:
+    lines = [
+        "# 不依赖 Shopme 的 10 小类试点报告",
+        "",
+        f"- 批次：`{BATCH_ID}`（独立库 `{meta.get('db_path', 'data/pilot_no_shopme/db/pilot.db')}`，"
+        f"未触碰生产库）；运行标记 `{meta.get('run', '-')}`",
+        f"- 生成时间：{meta['finished_at']}；耗时 {meta['elapsed_seconds']} 秒",
+        f"- 数据源：义乌购站内搜索 + 详情（免鉴权）；每请求间隔 ≥3 秒",
+        f"- 请求用量：搜索 {meta['search_requests']} 次、详情 {meta['detail_requests']} 次；"
+        f"视觉 {meta['visual_calls']} 件（额度上限 {meta['visual_limit']} 件/批），"
+        f"实际调用 {meta.get('visual_attempts', 0)} 次（含重试，重试救回 {meta.get('visual_recovered', 0)} 件）",
+        f"- 浏览器体检：{meta['browser']['verdict']}"
+        f"（playwright={meta['browser'].get('playwright', {}).get('available')}，"
+        f"渲染商品卡 {meta['browser'].get('page', {}).get('results_rendered')}）",
+        f"- 采样上限：每类最多 {meta.get('detail_per_sub', MAX_DETAIL_PER_SUB)} 件详情、"
+        f"{meta.get('visual_per_sub', MAX_VISUAL_PER_SUB)} 件视觉 —— 合格数只代表**该样本**，"
+        "不等于该类市场全貌",
+    ]
+    if meta.get("visual_limit_overridden"):
+        lines.append(f"- ⚠️ 本批视觉额度被显式放宽到 {meta['visual_limit']} 件/批"
+                     "（配置默认 60），属**补充采样**，不代表默认预算下的结果")
+    lines.extend(["", "## 1. 结论", ""])
+    met = [r for r in result["categories"] if r["funnel"]["selected"] >= TARGET]
+    lines.append(f"- 10 类中 **{len(met)}/10** 达到「每类 {TARGET} 个不同合格款式」；"
+                 f"合计合格款 **{result['total_selected']}** 个。")
+    lines.append(f"- 缺口：**{10 - len(met)} 类**未达标；未达标原因见下表最后一列。")
+    lines.append("- 口径：选款合格 ≠ 货源已确认 ≠ 可采购（本批未做采购审批，`purchase_ready` 恒为 0）。")
+    lines.append("")
+    lines.append("## 2. 每条小类漏斗")
+    lines.append("")
+    lines.append("| 小类 | 大类 | 搜索去重 | 品类+客群筛后 | 详情核验 | 视觉已评 | 视觉缺失 | 视觉≥12 | 可售可用 | 不同款式 | 合格款 | 缺口 | 未达标主因 |")
+    lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for r in result["categories"]:
+        f = r["funnel"]
+        gap = max(0, TARGET - f["selected"])
+        miss = f["visual_missing_transient"] + f["visual_not_assessed"]
+        lines.append(
+            f"| {r['subcategory']} | {r['major']} | {f['raw_unique']} | {f['matched']} | "
+            f"{f['detail_checked']} | {f['visual_ok']}/{f['detail_checked']} | {miss} | "
+            f"{f['visual_pass_12']} | "
+            f"{f['availability_available']} | {f['unique_styles']} | **{f['selected']}** | "
+            f"{gap} | {r['blocker'] or '—'} |")
+    lines.append("")
+    lines.append("## 3. 合格款明细")
+    lines.append("")
+    for r in result["categories"]:
+        if not r["selected"]:
+            continue
+        lines.append(f"### {r['subcategory']}（{r['major']}）")
+        lines.append("")
+        lines.append("| 商品 | 视觉 | 报价 | 起订 | 库存 | 链接 |")
+        lines.append("|---|---|---|---|---|---|")
+        for p in r["selected"]:
+            price = (f"¥{p['price_low']}–{p['price_high']}" if p.get("price_high") not in (None, p.get("price_low"))
+                     else f"¥{p['price_low']}")
+            lines.append(f"| {p['title'][:38]} | {p['visual_score']:.0f} | {price} | "
+                         f"{p['start_num'] or '—'} | {p['sku_stock'] or '—'} | "
+                         f"[详情]({p['product_url']}) |")
+        lines.append("")
+    lines.append("## 4. 缺口与原因（按类）")
+    lines.append("")
+    for r in result["categories"]:
+        if r["funnel"]["selected"] >= TARGET:
+            continue
+        lines.append(f"### {r['subcategory']}：{r['funnel']['selected']}/{TARGET}")
+        lines.append("")
+        lines.append(f"- 主因：{r['blocker'] or '未定位'}")
+        lines.append(f"- 搜索词与命中：{json.dumps(r['queries'], ensure_ascii=False)}")
+        lines.append(f"- 筛除：{json.dumps(r['rejected'], ensure_ascii=False)}")
+        for p in r["products"]:
+            lines.append(f"  - {p['title'][:36]}｜视觉 {p['visual_score']}｜"
+                         f"可售 {p['availability']}｜{p['selection_status']}：{p['selection_reason'][:60]}")
+        lines.append("")
+    lines.append("## 4.1 视觉缺失清单（不计入「视觉不达标」，单独披露）")
+    lines.append("")
+    missing = [(r["subcategory"], p) for r in result["categories"] for p in r["products"]
+               if p.get("visual_status") != "ok"]
+    if not missing:
+        lines.append("- 无：所有进入详情核验的商品都拿到了视觉评分。")
+    else:
+        lines.append(f"- 合计 **{len(missing)} 件**无视觉分（其中超额度未评 "
+                     f"{sum(1 for _s, p in missing if not p.get('visual_in_budget'))} 件、"
+                     f"重试后仍失败 {sum(1 for _s, p in missing if p.get('visual_in_budget'))} 件）。")
+        lines.append("")
+        lines.append("| 小类 | 商品 | 尝试次数 | 原因 |")
+        lines.append("|---|---|---|---|")
+        for sub, p in missing:
+            lines.append(f"| {sub} | {p['title'][:32]} | {p.get('visual_attempts', 0)} | "
+                         f"{(p.get('visual_reason') or '—')[:60]} |")
+    lines.append("")
+    lines.append("## 5. 口径与限制")
+    lines.append("")
+    lines.append("- 合格款 = 视觉 ≥12/20、标题属目标小类、非服装、非明确女款、"
+                 "7 天内有商品级可售字段（sellflag/canshow/库存）、同款只计 1 款。")
+    lines.append("- 义乌购 `numfound` 只是检索命中数，不当市场供给或销量；`sellCounts` 时间窗未知，未参与判断。")
+    lines.append("- 视觉评估为模型判断（Qwen-VL），只评设计/质感/尺码可见性，"
+                 "**不含客群匹配**；客群仅按标题确定性规则初筛。")
+    lines.append(f"- 视觉额度是「件/批」（`visual_call_limit`），本批每类最多 "
+                 f"{MAX_VISUAL_PER_SUB} 件进评估；超出额度的详情件如实标「未评估」，"
+                 "**不当作视觉不达标**。调用失败按 5s/15s 退避重试，重试不额外占额度。")
+    lines.append("- 本批全部来自真实观测，无 fixture 混入；未刷新任何历史观测时点。")
+    lines.append("- 未做采购核验：`purchase_ready` 恒 0，报价与库存为平台当次返回值，进货前需复验。")
+    return "\n".join(lines) + "\n"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="10 小类试点（义乌购商品级）")
+    ap.add_argument("--only", default=None, help="只跑指定小类，逗号分隔")
+    args = ap.parse_args()
+
+    only = {s.strip() for s in (args.only or "").split(",") if s.strip()}
+    subs = [s for s in PILOT_SUBS if not only or s[0] in only]
+
+    for d in (RAW_DIR, REPORT_DIR, CACHE_DIR, os.path.dirname(DB_PATH)):
+        os.makedirs(d, exist_ok=True)
+    store = Store(DB_PATH)
+    cfg = config_v2.v2_config()
+    # 补充采样可显式放宽视觉额度（默认严守配置 60 件/批）；放宽事实写进 meta 与报告
+    visual_limit_override = os.environ.get("PILOT_VISUAL_LIMIT", "").strip()
+    if visual_limit_override:
+        cfg = dict(cfg)
+        cfg["visual_call_limit"] = int(visual_limit_override)
+    reg = load_registry()
+
+    mapping_errors = []
+    for sub, major, _kw in PILOT_SUBS:
+        actual = reg.major_of(sub)
+        if actual != major:
+            mapping_errors.append({"sub": sub, "expected": major, "actual": actual})
+
+    started = time.time()
+    VISUAL_STATS.update({"items": 0, "attempts": 0, "recovered": 0})
+    store.upsert_batch({"batch_id": BATCH_ID, "status": "PILOT_RUNNING",
+                        "config_hash": config_v2.config_hash(cfg),
+                        "category_snapshot": {"pilot_subcategories": [s[0] for s in subs]},
+                        "config_snapshot": {"selection_policy_version":
+                                            cfg.get("selection_policy_version")}})
+    browser = browser_check.run()
+
+    search_requests = detail_requests = visual_calls = 0
+    categories = []
+    for sub, major, keywords in subs:
+        _log(f"=== {sub}（{major}）===")
+        session = yiwugo.new_session()
+        col = collect_sub(session, sub, keywords)
+        search_requests += max(1, len(col["queries"]))
+        _log(f"  原始 {col['raw']} 条，命中 {len(col['matched'])} 条，筛除 {col['rejected']}")
+
+        # 优先带图、标题短（更像单品而非堆词），保持搜索相关性顺序
+        cands = sorted(col["matched"], key=lambda x: (0 if x.get("image_url") else 1,
+                                                      len(x["title"])))
+        res = evaluate_sub(sub, cands, cfg, store, reg)
+        detail_requests += res["funnel"]["detail_checked"]
+        visual_calls += res["funnel"]["visual_in_budget"]
+        res["funnel"]["raw_unique"] = col["raw"]
+        res["funnel"]["matched"] = len(col["matched"])
+        res["rejected"] = col["rejected"]
+        res["queries"] = col["queries"]
+        res["major"] = major
+
+        f = res["funnel"]
+        res["blocker"] = diagnose_blocker(f)
+        _log(f"  合格 {f['selected']}/{TARGET}；{res['blocker'] or '达标'}")
+        categories.append(res)
+
+    total_selected = sum(r["funnel"]["selected"] for r in categories)
+    finished = _now()
+    meta = {
+        "batch_id": BATCH_ID, "run": RUN_TAG,
+        "started_at": datetime.fromtimestamp(started).astimezone()
+        .isoformat(timespec="seconds"), "finished_at": finished,
+        "elapsed_seconds": round(time.time() - started, 1),
+        "search_requests": search_requests, "detail_requests": detail_requests,
+        "visual_calls": visual_calls, "visual_limit": cfg.get("visual_call_limit"),
+        "visual_limit_overridden": bool(visual_limit_override),
+        "detail_per_sub": MAX_DETAIL_PER_SUB, "visual_per_sub": MAX_VISUAL_PER_SUB,
+        "visual_attempts": VISUAL_STATS["attempts"],
+        "visual_recovered": VISUAL_STATS["recovered"],
+        "browser": browser, "mapping_errors": mapping_errors,
+        "db_path": os.path.relpath(DB_PATH, BASE_DIR).replace(os.sep, "/"),
+    }
+    result = {"batch_id": BATCH_ID, "target_per_sub": TARGET,
+              "categories": categories, "total_selected": total_selected,
+              "meta": meta}
+    _dump(os.path.join(REPORT_DIR, "pilot_result.json"), result)
+    with open(os.path.join(REPORT_DIR, "pilot_report.md"), "w", encoding="utf-8") as f:
+        f.write(render_report(result, meta))
+    with open(os.path.join(REPORT_DIR, "pilot_funnel.csv"), "w", encoding="utf-8-sig",
+              newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["subcategory", "major", "raw_unique", "matched", "detail_checked",
+                    "visual_ok", "visual_missing_transient", "visual_not_assessed",
+                    "visual_pass_12", "availability_available",
+                    "unique_styles", "selected", "gap", "blocker"])
+        for r in categories:
+            fu = r["funnel"]
+            w.writerow([r["subcategory"], r["major"], fu["raw_unique"], fu["matched"],
+                        fu["detail_checked"], fu["visual_ok"],
+                        fu["visual_missing_transient"], fu["visual_not_assessed"],
+                        fu["visual_pass_12"],
+                        fu["availability_available"], fu["unique_styles"], fu["selected"],
+                        max(0, TARGET - fu["selected"]), r["blocker"]])
+    store.upsert_batch({"batch_id": BATCH_ID, "status": "PILOT_DONE",
+                        "config_hash": config_v2.config_hash(cfg)})
+    store.save_report_snapshot(f"RPT-{BATCH_ID}", BATCH_ID, "pilot", result)
+
+    print(json.dumps({"batch_id": BATCH_ID, "total_selected": total_selected,
+                      "met": sum(1 for r in categories if r["funnel"]["selected"] >= TARGET),
+                      "of": len(categories), "elapsed_seconds": meta["elapsed_seconds"],
+                      "report": os.path.relpath(os.path.join(REPORT_DIR, "pilot_report.md"),
+                                                BASE_DIR)},
+                     ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
