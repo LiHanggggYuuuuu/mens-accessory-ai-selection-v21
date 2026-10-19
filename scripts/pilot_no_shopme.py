@@ -189,12 +189,16 @@ def _assess_once(it: dict):
                                      "image_url": it["image_url"]})
 
 
-def assess_visual(items: list, cfg: dict) -> dict:
+def assess_visual(items: list, cfg: dict, budget_left: int | None = None) -> dict:
     """按小类上限评估；瞬时失败重试，仍失败如实记 missing 并保留原因。
 
-    额度口径：`visual_call_limit` 是「件/批」，同一件重试不额外占额度。
+    额度口径：`visual_call_limit` 是「件/批」，同一件重试或重复评估不额外占额度。
+    `budget_left` 是本批**剩余件额度**，由主循环逐类递减——只靠每类上限时，
+    参数一调（10 类 × 10 件）就会冲破全批总额度。
     """
     limit = min(MAX_VISUAL_PER_SUB, int(cfg.get("visual_call_limit", 60)))
+    if budget_left is not None:
+        limit = min(limit, max(0, int(budget_left)))
     out = {}
     for it in items[:limit]:
         if VISUAL_REPEATS > 1:
@@ -260,7 +264,8 @@ def mark_style_representatives(rows: list) -> None:
         r.setdefault("style_representative", True)
 
 
-def evaluate_sub(sub: str, candidates: list, cfg: dict, store: Store, reg) -> dict:
+def evaluate_sub(sub: str, candidates: list, cfg: dict, store: Store, reg,
+                 visual_budget_left: int | None = None) -> dict:
     session = yiwugo.new_session()
     detailed = []
     for i, it in enumerate(candidates[:MAX_DETAIL_PER_SUB]):
@@ -270,7 +275,7 @@ def evaluate_sub(sub: str, candidates: list, cfg: dict, store: Store, reg) -> di
         _dump(os.path.join(RAW_DIR, f"{sub}__detail__{it['product_id']}.json"),
               detailed[-1])
 
-    visual_map = assess_visual(detailed, cfg)
+    visual_map = assess_visual(detailed, cfg, budget_left=visual_budget_left)
 
     rows, evidence_rows = [], []
     for it in detailed:
@@ -590,7 +595,7 @@ def main() -> int:
         os.makedirs(d, exist_ok=True)
     store = Store(DB_PATH)
     cfg = config_v2.v2_config()
-    # 补充采样可显式放宽视觉额度（默认严守配置 60 件/批）；放宽事实写进 meta 与报告
+    # 补充采样可显式放宽视觉额度（默认严守配置 100 件/批）；放宽事实写进 meta 与报告
     visual_limit_override = os.environ.get("PILOT_VISUAL_LIMIT", "").strip()
     if visual_limit_override:
         cfg = dict(cfg)
@@ -624,7 +629,8 @@ def main() -> int:
         # 优先带图、标题短（更像单品而非堆词），保持搜索相关性顺序
         cands = sorted(col["matched"], key=lambda x: (0 if x.get("image_url") else 1,
                                                       len(x["title"])))
-        res = evaluate_sub(sub, cands, cfg, store, reg)
+        res = evaluate_sub(sub, cands, cfg, store, reg,
+                           visual_budget_left=int(cfg.get("visual_call_limit", 60)) - visual_calls)
         detail_requests += res["funnel"]["detail_checked"]
         visual_calls += res["funnel"]["visual_in_budget"]
         res["funnel"]["raw_unique"] = col["raw"]

@@ -73,6 +73,23 @@ class TestVisualRetry(unittest.TestCase):
             out = pilot.assess_visual(self.items, {"visual_call_limit": 2})
         self.assertEqual(len(out), 2)                      # 只 2 件进评估
 
+    def test_全批剩余额度会压过每类上限(self):
+        """10 类 × 10 件会冲破全批总额度：必须由剩余件额度兜住。"""
+        with mock.patch.object(pilot, "_assess_once",
+                               lambda it: {"status": "ok", "visual_score": 10}), \
+                mock.patch.object(pilot, "VISUAL_RETRY_BACKOFF", (0,)):
+            # 每类上限 3 件、全批只剩 1 件 → 只评 1 件
+            out = pilot.assess_visual(self.items, {"visual_call_limit": 100},
+                                      budget_left=1)
+        self.assertEqual(len(out), 1)
+
+    def test_剩余额度为零时不评估(self):
+        with mock.patch.object(pilot, "_assess_once",
+                               lambda it: {"status": "ok", "visual_score": 10}):
+            out = pilot.assess_visual(self.items, {"visual_call_limit": 100},
+                                      budget_left=0)
+        self.assertEqual(out, {})
+
 
 class TestDiagnoseBlocker(unittest.TestCase):
     """未达标原因必须能同时指出多个闸门，且区分「没评」与「不达标」。"""
