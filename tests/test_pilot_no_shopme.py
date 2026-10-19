@@ -106,5 +106,39 @@ class TestDiagnoseBlocker(unittest.TestCase):
         self.assertIn("不同款式仅 2 个", text)
 
 
+class TestStyleRepresentative(unittest.TestCase):
+    """同簇只计 1 款，且必须由最强的一件当代表（不能按遇到顺序）。"""
+
+    def _row(self, pk, cluster, score, status="SELECTED", avail="AVAILABLE"):
+        return {"product_key": pk, "style_cluster": cluster, "visual_score": score,
+                "selection_status": status, "availability": avail}
+
+    def test_低分先出现也不能占住簇(self):
+        low = self._row("a", "c1", 11)
+        high = self._row("b", "c1", 13)
+        pilot.mark_style_representatives([low, high])
+        self.assertFalse(low["style_representative"])
+        self.assertTrue(high["style_representative"])
+        self.assertEqual(low["selection_status"], "SELECTED_DUPLICATE_CLUSTER")
+
+    def test_不同簇各留一个代表(self):
+        rows = [self._row("a", "c1", 12), self._row("b", "c2", 9, status="NEEDS_REVIEW")]
+        pilot.mark_style_representatives(rows)
+        self.assertTrue(all(r["style_representative"] for r in rows))
+
+    def test_同分时优先可售证据(self):
+        no_avail = self._row("a", "c1", 13, avail="UNKNOWN")
+        avail = self._row("b", "c1", 13)
+        pilot.mark_style_representatives([no_avail, avail])
+        self.assertTrue(avail["style_representative"])
+        self.assertFalse(no_avail["style_representative"])
+
+    def test_非SELECTED的重复件不改状态(self):
+        first = self._row("a", "c1", 13)
+        second = self._row("b", "c1", 11, status="NEEDS_REVIEW")
+        pilot.mark_style_representatives([first, second])
+        self.assertEqual(second["selection_status"], "NEEDS_REVIEW")
+
+
 if __name__ == "__main__":
     unittest.main()

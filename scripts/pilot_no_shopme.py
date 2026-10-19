@@ -47,7 +47,7 @@ CACHE_DIR = os.path.join(PILOT_ROOT, "cache")
 BATCH_ID = "PILOT_NO_SHOPME_20261019"
 TARGET = 3
 # 运行标记：run1 因视觉额度浪费 + 瞬时失败被判定不可用（产物已备份），run2 起带重试
-RUN_TAG = os.environ.get("PILOT_RUN_TAG", "run2")
+RUN_TAG = os.environ.get("PILOT_RUN_TAG") or OUT_TAG or "run2"
 
 # (小类, 期望大类, 搜索词序列)；大类用于核对分类口径，不改分类池
 PILOT_SUBS = [
@@ -235,6 +235,31 @@ def assess_visual(items: list, cfg: dict) -> dict:
     return out
 
 
+def mark_style_representatives(rows: list) -> None:
+    """同簇只计 1 款，且由该簇里**最强**的一件当代表（原地修改 rows）。
+
+    坑（2026-10-19 实测）：按遇到顺序取代表，会让低分件占住簇、高分件被判重复丢掉
+    （裤链 13 分被 11 分挤掉、耳夹 12 分被 10 分挤掉），直接少算合格款。
+    """
+    seen = set()
+    order = sorted(rows, key=lambda r: (
+        -(r.get("visual_score") if r.get("visual_score") is not None else -1),
+        0 if r.get("availability") == selection.AVAIL_AVAILABLE else 1,
+    ))
+    for r in order:
+        cid = r.get("style_cluster")
+        r["style_representative"] = True
+        if cid and cid in seen:
+            r["style_representative"] = False
+            r["dedup_note"] = "与已计款式同簇（颜色/尺码/重复链接），不重复计数"
+            if r.get("selection_status") == selection.SELECTED:
+                r["selection_status"] = "SELECTED_DUPLICATE_CLUSTER"
+        elif cid:
+            seen.add(cid)
+    for r in rows:                       # 输出仍按原顺序，仅代表权变了
+        r.setdefault("style_representative", True)
+
+
 def evaluate_sub(sub: str, candidates: list, cfg: dict, store: Store, reg) -> dict:
     session = yiwugo.new_session()
     detailed = []
@@ -312,18 +337,8 @@ def evaluate_sub(sub: str, candidates: list, cfg: dict, store: Store, reg) -> di
             "observed_at": it.get("observed_at"),
         })
 
-    # 款式去重：同簇只让第一件计为合格款
-    seen_clusters = set()
-    for r in rows:
-        cid = r["style_cluster"]
-        r["style_representative"] = True
-        if cid and cid in seen_clusters:
-            r["style_representative"] = False
-            r["dedup_note"] = "与已计款式同簇（颜色/尺码/重复链接），不重复计数"
-            if r["selection_status"] == selection.SELECTED:
-                r["selection_status"] = "SELECTED_DUPLICATE_CLUSTER"
-        elif cid:
-            seen_clusters.add(cid)
+    # 款式去重：同簇只计 1 款，由该簇里最强的一件当代表
+    mark_style_representatives(rows)
 
     # 落库（独立 DB）
     from v2.identity import Observation
@@ -402,6 +417,10 @@ def diagnose_blocker(f: dict, target: int = TARGET) -> str:
         limits.append(f"视觉≥12 仅 {f['visual_pass_12']} 件（已评 {f.get('visual_ok', 0)}）")
     if f.get("unique_styles", 0) < target:
         limits.append(f"不同款式仅 {f['unique_styles']} 个")
+    if not limits and f.get("visual_pass_12", 0) >= target:
+        # 过线款够数却凑不齐合格：被可售证据或同款去重折掉了，必须说清楚
+        limits.append(f"过线 {f['visual_pass_12']} 件但仅 {f.get('selected', 0)} 件可用"
+                      f"（其余卡在可售证据或同款去重）")
     text = "；".join(limits) if limits else "达标款式不足目标数"
     missed = (f.get("visual_missing_transient", 0) or 0) + (f.get("visual_not_assessed", 0) or 0)
     if missed:
@@ -436,10 +455,12 @@ def render_report(result: dict, meta: dict) -> str:
         lines.append(f"- 视觉判定：每件重复 {repeats} 次取**中位数**（单次评分 σ≈2.3，"
                      "不重复会把噪声当结论）")
     lines.extend(["", "## 1. 结论", ""])
+    total_subs = len(result["categories"])
     met = [r for r in result["categories"] if r["funnel"]["selected"] >= TARGET]
-    lines.append(f"- 10 类中 **{len(met)}/10** 达到「每类 {TARGET} 个不同合格款式」；"
+    lines.append(f"- {total_subs} 类中 **{len(met)}/{total_subs}** 达到"
+                 f"「每类 {TARGET} 个不同合格款式」；"
                  f"合计合格款 **{result['total_selected']}** 个。")
-    lines.append(f"- 缺口：**{10 - len(met)} 类**未达标；未达标原因见下表最后一列。")
+    lines.append(f"- 缺口：**{total_subs - len(met)} 类**未达标；未达标原因见下表最后一列。")
     lines.append("- 口径：选款合格 ≠ 货源已确认 ≠ 可采购（本批未做采购审批，`purchase_ready` 恒为 0）。")
     tier_sum = {k: sum(r["funnel"].get(k, 0) for r in result["categories"])
                 for k in ("availability_in_stock", "availability_no_stock_field",
