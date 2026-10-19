@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
 
@@ -162,12 +163,85 @@ def assess_one(product: dict) -> dict:
     }
 
 
+def assess_stable(product: dict, *, repeats: int = 3, interval: float = 3.0,
+                  threshold: int = 12) -> dict:
+    """N 次重复评估取中位数（稳定性优先）。
+
+    为什么需要（2026-10-19 实测）：同一张图连续两次评估，49 件共同商品里 42 件分数不同，
+    标准差 2.26，**20% 在 12 分门槛两侧翻转**；对边界件各评 3 次，内部极差均值 3.1 分。
+    单次分数不足以判定「合格」，必须用重复评估压噪声。
+
+    口径：
+    - `visual_score` = N 次**有效**分数的中位数（失败样本不计入，不补 0）；
+    - `design_score` / `texture_score` = 各字段中位数，便于解释差异来源；
+    - `style_tag` = 多数票（并列时取最接近中位数分数的那次）；
+    - `agreement` = 过线票数 / 有效次数，供上层标注「边界件需复核」；
+    - 全部失败 → missing，并保留每份失败原因（不伪造分数）。
+    """
+    reps = max(1, int(repeats or 1))
+    base = {"product_name": product.get("product_name", "未知商品")}
+    if not product.get("image_url"):
+        return {**base, "status": "missing", "reason": "无商品图片", "samples": [],
+                "repeats": reps}
+
+    import statistics as _st
+
+    samples = []
+    for i in range(reps):
+        if i and interval:
+            time.sleep(interval)
+        samples.append(assess_one(product))
+
+    ok = [s for s in samples if s.get("status") == "ok" and s.get("visual_score") is not None]
+    if not ok:
+        reasons = [s.get("reason") or "未知" for s in samples]
+        return {**base, "status": "missing", "reason": "；".join(dict.fromkeys(reasons))[:200],
+                "samples": [s.get("status") for s in samples], "repeats": reps,
+                "attempts": len(samples)}
+
+    scores = [int(s["visual_score"]) for s in ok]
+    median_score = _st.median(scores)
+    design = _st.median([int(s.get("design_score") or 0) for s in ok])
+    texture = _st.median([int(s.get("texture_score") or 0) for s in ok])
+    has_size = sum(1 for s in ok if s.get("has_size_param")) * 2 > len(ok)
+
+    tags = [s.get("style_tag") or "其他" for s in ok]
+    counts = {t: tags.count(t) for t in set(tags)}
+    top = max(counts.values())
+    winners = [t for t, c in counts.items() if c == top]
+    if len(winners) > 1:
+        nearest = min(ok, key=lambda s: abs(int(s["visual_score"]) - median_score))
+        style_tag = nearest.get("style_tag") or "其他"
+    else:
+        style_tag = winners[0]
+
+    passed = sum(1 for s in scores if s >= threshold)
+    return {
+        **base,
+        "status": "ok",
+        "visual_score": median_score,
+        "design_score": design,
+        "texture_score": texture,
+        "size_score": 4 if has_size else 0,
+        "has_size_param": has_size,
+        "style_tag": style_tag,
+        "samples": scores,
+        "valid_samples": len(ok),
+        "attempts": len(samples),
+        "repeats": reps,
+        "agreement": round(passed / len(ok), 2),
+        "unstable": bool(len(set([s >= threshold for s in scores])) > 1),
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(description="视觉质感评估 - 评分卡视觉维度")
     ap.add_argument("--products", required=True, help="候选商品 JSON 路径")
     ap.add_argument("--out", default=None, help="输出路径（默认与 products 同目录 _visual.json）")
     ap.add_argument("--limit", type=int, default=0, help="最多评估商品数（0=全部）")
     ap.add_argument("--workers", type=int, default=6, help="并发数（视觉 API 为 IO 等待，默认 6）")
+    ap.add_argument("--repeats", type=int, default=1,
+                    help="每件重复评估次数，>1 时取中位数（稳定性模式；成本按倍数增加，串行执行）")
     args = ap.parse_args()
 
     with open(args.products, "r", encoding="utf-8") as f:
@@ -182,7 +256,11 @@ def main():
     results = []
     ok = 0
     workers = max(1, int(args.workers or 1))
-    if workers == 1:
+    if args.repeats and args.repeats > 1:
+        # 稳定性模式：串行，避免「并发 × 重复」把视觉服务打爆（实测会触发瞬时失败）
+        for p in products:
+            results.append(assess_stable(p, repeats=args.repeats))
+    elif workers == 1:
         for p in products:
             results.append(assess_one(p))
     else:
@@ -192,8 +270,16 @@ def main():
     for r in results:
         if r.get("status") == "ok":
             ok += 1
-        print(f"  [{'OK ' if r['status'] == 'ok' else 'MISS'}] {r['product_name'][:24]}"
-              + (f" 视觉分{r['visual_score']} 风格:{r['style_tag']}" if r['status'] == 'ok' else f" - {r.get('reason')}"),
+        extra = ""
+        if r.get("status") == "ok":
+            extra = f" 视觉分{r['visual_score']} 风格:{r['style_tag']}"
+            if r.get("samples"):
+                extra += f" 样本{r['samples']}"
+            if r.get("unstable"):
+                extra += " [边界不稳]"
+        else:
+            extra = f" - {r.get('reason')}"
+        print(f"  [{'OK ' if r['status'] == 'ok' else 'MISS'}] {r['product_name'][:24]}{extra}",
               file=sys.stderr)
 
     out = args.out
