@@ -69,6 +69,7 @@ class TestAssessStable(unittest.TestCase):
         r = visual_assess.assess_stable(PRODUCT, repeats=3, interval=0)
         self.assertTrue(r["unstable"])
         self.assertEqual(r["agreement"], 0.33)        # 3 次只有 1 次过 12
+        self.assertEqual(r["pass_ratio"], 0.33)       # 同值新名，语义更清楚
 
     def test_稳定过线不算不稳(self):
         self._seq(_ok(13), _ok(14), _ok(15))

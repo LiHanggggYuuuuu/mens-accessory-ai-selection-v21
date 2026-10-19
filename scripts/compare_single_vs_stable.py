@@ -23,7 +23,8 @@ def flatten(res):
             out[p["product_id"]] = {
                 "sub": c["subcategory"], "title": p["title"],
                 "score": p["visual_score"], "status": p["selection_status"],
-                "samples": p.get("visual_samples"), "agreement": p.get("visual_agreement"),
+                "samples": p.get("visual_samples"),
+                "agreement": p.get("visual_pass_ratio", p.get("visual_agreement")),
                 "unstable": p.get("visual_unstable"),
                 "tier": p.get("availability_tier"),
                 "url": p.get("product_url"),

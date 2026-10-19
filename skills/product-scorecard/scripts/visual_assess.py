@@ -312,7 +312,9 @@ def assess_stable(product: dict, *, repeats: int = 3, interval: float = 3.0,
     - `visual_score` = N 次**有效**分数的中位数（失败样本不计入，不补 0）；
     - `design_score` / `texture_score` = 各字段中位数，便于解释差异来源；
     - `style_tag` = 多数票（并列时取最接近中位数分数的那次）；
-    - `agreement` = 过线票数 / 有效次数，供上层标注「边界件需复核」；
+    - `pass_ratio` = 过线票数 / 有效次数，供上层标注「边界件需复核」；
+      `agreement` 是同值旧名（保留兼容），**语义是过线比例，不是分数一致性**
+      —— [11,11,11] 的 pass_ratio 是 0.0，三次分数完全一致但都不过线；
     - 全部失败 → missing，并保留每份失败原因（不伪造分数）。
     """
     reps = max(1, int(repeats or 1))
@@ -332,9 +334,13 @@ def assess_stable(product: dict, *, repeats: int = 3, interval: float = 3.0,
     ok = [s for s in samples if s.get("status") == "ok" and s.get("visual_score") is not None]
     if not ok:
         reasons = [s.get("reason") or "未知" for s in samples]
-        return {**base, "status": "missing", "reason": "；".join(dict.fromkeys(reasons))[:200],
-                "samples": [s.get("status") for s in samples], "repeats": reps,
-                "attempts": len(samples)}
+        codes = {s.get("reason_code") for s in samples if s.get("reason_code")}
+        out = {**base, "status": "missing", "reason": "；".join(dict.fromkeys(reasons))[:200],
+               "samples": [s.get("status") for s in samples], "repeats": reps,
+               "attempts": len(samples)}
+        if len(codes) == 1:
+            out["reason_code"] = codes.pop()      # 三份失败原因一致才归因，否则不猜
+        return out
 
     scores = [int(s["visual_score"]) for s in ok]
     median_score = _st.median(scores)
@@ -366,7 +372,8 @@ def assess_stable(product: dict, *, repeats: int = 3, interval: float = 3.0,
         "valid_samples": len(ok),
         "attempts": len(samples),
         "repeats": reps,
-        "agreement": round(passed / len(ok), 2),
+        "pass_ratio": round(passed / len(ok), 2),
+        "agreement": round(passed / len(ok), 2),   # 旧名，语义同上
         "unstable": bool(len(set([s >= threshold for s in scores])) > 1),
     }
 

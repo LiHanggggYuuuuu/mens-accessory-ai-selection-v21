@@ -215,7 +215,7 @@ def assess_visual(items: list, cfg: dict, budget_left: int | None = None) -> dic
             out[it["product_key"]] = r
             _log(f"    visual {it['product_id']} -> {r.get('status')} "
                  f"{r.get('visual_score', '-')} 样本{r.get('samples')} "
-                 f"agreement={r.get('agreement')}")
+                 f"pass_ratio={r.get('pass_ratio')}")
             continue
 
         r, attempts = None, 0
@@ -326,9 +326,10 @@ def evaluate_sub(sub: str, candidates: list, cfg: dict, store: Store, reg,
             "spec": it.get("spec"), "material": it.get("material"),
             "visual_score": res.get("visual_score"), "visual_status": vis.get("status"),
             "visual_reason": vis.get("reason"), "visual_attempts": vis.get("attempts", 0),
+            "visual_reason_code": vis.get("reason_code"),
             "visual_in_budget": in_budget,
             "visual_samples": vis.get("samples"),
-            "visual_agreement": vis.get("agreement"),
+            "visual_pass_ratio": vis.get("pass_ratio", vis.get("agreement")),
             "visual_unstable": bool(vis.get("unstable")),
             "style_tag": vis.get("style_tag"),
             "availability": res.get("availability_status"),
@@ -380,6 +381,11 @@ def evaluate_sub(sub: str, candidates: list, cfg: dict, store: Store, reg,
             "detail_checked": len(rows),
             "visual_ok": sum(1 for r in rows if r["visual_status"] == "ok"),
             "visual_in_budget": sum(1 for r in rows if r.get("visual_in_budget")),
+            "visual_missing_image": sum(1 for r in rows
+                                        if r.get("visual_in_budget")
+                                        and r.get("visual_status") != "ok"
+                                        and str(r.get("visual_reason_code") or "")
+                                        .startswith("IMAGE_")),
             "visual_missing_transient": sum(1 for r in rows if r.get("visual_in_budget")
                                             and r["visual_status"] != "ok"),
             "visual_not_assessed": sum(1 for r in rows if not r.get("visual_in_budget")),
@@ -555,9 +561,16 @@ def render_report(result: dict, meta: dict) -> str:
     if not missing:
         lines.append("- 无：所有进入详情核验的商品都拿到了视觉评分。")
     else:
-        lines.append(f"- 合计 **{len(missing)} 件**无视觉分（其中超额度未评 "
-                     f"{sum(1 for _s, p in missing if not p.get('visual_in_budget'))} 件、"
-                     f"重试后仍失败 {sum(1 for _s, p in missing if p.get('visual_in_budget'))} 件）。")
+        n_over = sum(1 for _s, p in missing if not p.get("visual_in_budget"))
+        n_img = sum(1 for _s, p in missing
+                    if str(p.get("visual_reason_code") or "").startswith("IMAGE_"))
+        n_other = len(missing) - n_over - n_img
+        lines.append(f"- 合计 **{len(missing)} 件**无视觉分（超额度未评 {n_over} 件、"
+                     f"图片下载失败 {n_img} 件、模型调用失败 {n_other} 件）。")
+        if n_img:
+            lines.append("- ⚠️ 图片下载失败**不等于视觉不达标**：这些商品根本没送到模型。"
+                         "图片 CDN 会对突发下载量返回 403，本次已用本地缓存 + 退避重试处理；"
+                         "仍有残留说明当时限流较重，应重跑而不是判定为不合格。")
         lines.append("")
         lines.append("| 小类 | 商品 | 尝试次数 | 原因 |")
         lines.append("|---|---|---|---|")
