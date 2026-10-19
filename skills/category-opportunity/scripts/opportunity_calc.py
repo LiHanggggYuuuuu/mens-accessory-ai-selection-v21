@@ -39,7 +39,10 @@ def opportunity_score(stats: dict, content_potential: float = DEFAULT_CONTENT_PO
       低于下限视为几乎无货可卖；需求负增长直接剔除。
     """
     supply = stats.get("supply_count", 0) or 0
-    growth = stats.get("sales_growth", 0.0) or 0.0
+    # 2026-10-19：增长率为 null 表示**未观测**（降级通道拿不到），按 0 参与计算，
+    # 但调用方必须能区分「未知」与「真实零增长」（见 main 里的 growth_known）
+    growth_raw = stats.get("sales_growth")
+    growth = float(growth_raw) if growth_raw is not None else 0.0
     if supply < min_supply or growth < 0:
         return None
     raw = (growth + 0.5) / math.log(supply + 1) * content_potential * 1000
@@ -75,8 +78,9 @@ def main():
         if score is None:
             continue
         category = s["category"]
-        growth_pct = f"+{int(s['sales_growth'] * 100)}%" if s.get("sales_growth", 0) >= 0 \
-            else f"{int(s['sales_growth'] * 100)}%"
+        g = s.get("sales_growth")
+        growth_pct = ("未知" if g is None
+                      else f"+{int(g * 100)}%" if g >= 0 else f"{int(g * 100)}%")
         dao.insert_category(
             category_name=category,
             opportunity_score=score,

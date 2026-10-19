@@ -21,9 +21,15 @@
     product-scorecard/real_products_候选商品.json
 
 重要口径（与 docs/数据源局限 一致，不伪造）：
-- `sales_volume` 数据源只给文本标签（"热销商品"）→ 退化为 1/0 二值代理；
-- `avg_monthly_sales` / `sales_growth` / `video_count` 拿不到 → 如实写 0；
-- 1688 货源不在此脚本内（需另跑 source_1688 或人工回填），故不产出 sourcing 文件。
+- 品类用 **52 小类标准分类**（v2.taxonomy），不再自造「男士项链」这类词，
+  否则 V1/V2 覆盖率无法比较；
+- `sales_volume` 数据源只给文本标签（"热销商品"）→ 保留原文
+  `sales_volume_text`，同时给 1/0 二值代理 `sales_volume`（`sales_volume_basis` 标明性质）；
+- `avg_monthly_sales` / `sales_growth` / `video_count` 拿不到 → 写 `null`（不是 0），
+  避免「0 增长」「0 视频」被当成真实观测；
+- 商品级 `competition_count` 无法获得 → 写 `null`，另给 `observed_supply_count`
+  （本批实际抓到的同小类条数，口径明确为样本量，不冒充竞品数）；
+- 1688 货源不在此脚本内（另跑 scripts/sourcing_round.py），故不产出 sourcing 文件。
 """
 from __future__ import annotations
 
@@ -32,6 +38,12 @@ import json
 import os
 import re
 import sys
+
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE not in sys.path:
+    sys.path.insert(0, BASE)
+
+from v2.taxonomy import classify_or_unclassified  # noqa: E402
 
 # 搜索词 → 细分类（与 config.SEED_KEYWORDS / 品类分类学对齐）
 KEYWORD_CATEGORY = {
@@ -144,6 +156,14 @@ def sales_binary(item: dict) -> int:
     return 1
 
 
+def sales_text(item: dict) -> str | None:
+    """原始销量文本（"热销商品"/空）——保留原样，便于追溯代理依据。"""
+    raw = item.get("sales_volume")
+    if raw in (None, "", "0", "0.0"):
+        return None
+    return str(raw)
+
+
 def product_url(item: dict) -> str:
     pid = str(item.get("product_id") or "").strip()
     if pid:
@@ -194,13 +214,16 @@ def main() -> int:
         if args.max_price and price > args.max_price:
             dropped_price += 1
             continue
+        name = norm(p.get("original_name")) or norm(p.get("name"))
         rows.append({
             "product_id": pid,
-            "name": norm(p.get("original_name")) or norm(p.get("name")),
+            "name": name,
             "name_en": norm(p.get("name")),
-            "category": pick_category(p),
+            "category": classify_or_unclassified(f"{name} {norm(p.get('name'))}"),
+            "legacy_category": pick_category(p),
             "price": price,
             "sales_volume": sales_binary(p),
+            "sales_volume_text": sales_text(p),
             "image": norm(p.get("image")),
             "url": product_url(p),
             "shop": norm(p.get("shop_name")),
@@ -214,32 +237,43 @@ def main() -> int:
         "platform": "淘宝",
     } for r in rows]
 
-    # --- 2) 品类统计：供给数=真实抓取条数；销量/增长拿不到写 0 ---
+    # --- 2) 品类统计：supply_count=本批真实抓到的条数（样本量，不是全市场竞品数）；
+    #        销量均值/增长拿不到 → null，绝不写 0 冒充「零增长」 ---
     by_cat: dict[str, list] = {}
     for r in rows:
         by_cat.setdefault(r["category"], []).append(r)
     stats = [{
         "category": cat,
         "supply_count": len(items),
-        "avg_monthly_sales": 0,
-        "sales_growth": 0.0,
+        "supply_count_scope": "OBSERVED_SAMPLE",
+        "avg_monthly_sales": None,
+        "sales_growth": None,
     } for cat, items in sorted(by_cat.items())]
 
     # --- 3) 价格：每个商品一条（pricing_calc 自行分桶） ---
     prices = [{"category": r["category"], "price": r["price"],
-               "sales_volume": r["sales_volume"]} for r in rows]
+               "sales_volume": r["sales_volume"],
+               "sales_volume_text": r["sales_volume_text"],
+               "sales_volume_basis": "BINARY_PROXY"} for r in rows]
 
-    # --- 4) 评分卡候选：全部商品（含口碑字段留空 → 走保守口径） ---
+    # --- 4) 评分卡候选：全部商品（口碑字段留空 → 走保守口径） ---
     products = [{
         "product_name": r["name"],
         "category": r["category"],
         "price": r["price"],
         "sales_volume": r["sales_volume"],
+        "sales_volume_text": r["sales_volume_text"],
+        "sales_volume_basis": "BINARY_PROXY",
         "source_platform": "淘宝",
         "image_url": r["image"],
         "product_url": r["url"],
-        "competition_count": len(by_cat[r["category"]]),
-        "video_count": 0,
+        # 观察到的同小类样本量：口径明确，不冒充「同款竞品数」
+        "observed_supply_count": len(by_cat[r["category"]]),
+        "competition_count": None,
+        "competition_scope": "UNKNOWN",
+        "video_count": None,
+        "positive_rate": None,
+        "negative_signals": None,
         "product_id": r["product_id"],
         "shop_name": r["shop"],
     } for r in rows]
@@ -258,9 +292,13 @@ def main() -> int:
             json.dump(data, f, ensure_ascii=False, indent=2)
         print(f"写出 {path} ({len(data)} 条)")
 
+    n_unclass = sum(1 for r in rows if r["category"] == "未分类")
     print(json.dumps({
         "raw_items": len(flat), "kept": len(rows),
         "categories": {k: len(v) for k, v in sorted(by_cat.items())},
+        "unclassified": n_unclass,
+        "unclassified_ratio": round(n_unclass / max(1, len(rows)), 3),
+        "taxonomy": "v2 52 小类标准分类（未分类不参与品类统计的解读）",
         "dropped_duplicate": dropped_dup,
         "dropped_excluded_female_couple_student": dropped_excluded,
         "dropped_price_invalid": dropped_price,
