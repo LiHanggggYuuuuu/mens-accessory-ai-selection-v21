@@ -61,11 +61,13 @@ class T06GapPlanner(unittest.TestCase):
         self.assertEqual([t["query"] for t in tasks], ["韩版棒球帽", "硬顶棒球帽"],
                          "已试过的词不重复；剩余变体按顺序补")
 
-    # ---- AC11：156 目标 vs 60 上限，先报不足 ----
+    # ---- AC11：156 目标 vs 额度上限，先报不足 ----
     def test_AC11c_视觉容量不足先报告(self):
         scope = {"subcategories": [f"s{i}" for i in range(52)]}
         cands = [{"visual_known": False} for _ in range(156)]
-        cap = visual.estimate_capacity(scope, cands, {"visual_used": 0}, self.cfg)
+        # 额度显式给 60，验证的是「不足先报告」的逻辑，不绑死产品默认值
+        cfg = dict(self.cfg, visual_call_limit=60)
+        cap = visual.estimate_capacity(scope, cands, {"visual_used": 0}, cfg)
         self.assertEqual(cap["target_visual_evals"], 156)
         self.assertEqual(cap["need_new"], 156)
         self.assertEqual(cap["remaining"], 60)
@@ -74,10 +76,24 @@ class T06GapPlanner(unittest.TestCase):
         self.assertEqual(cap["fair_quota_per_sub"], 1, "52 类轮询，每类先 1 次")
         self.assertIn("不降低视觉门槛", cap["note"])
 
+    def test_默认视觉额度100件可覆盖10类深采样(self):
+        """2026-10-19 店主拍板 60→100：稳定模式 ×3，100 件 = 300 次调用。"""
+        self.assertEqual(config_v2.v2_config()["visual_call_limit"], 100)
+        scope = {"subcategories": [f"s{i}" for i in range(10)]}
+        cands = [{"visual_known": False} for _ in range(100)]
+        cap = visual.estimate_capacity(scope, cands, {"visual_used": 0},
+                                       config_v2.v2_config())
+        self.assertEqual(cap["remaining"], 100)
+        self.assertEqual(cap["shortfall"], 0)
+        self.assertEqual(cap["verdict"], "CAPACITY_OK")
+        self.assertEqual(cap["fair_quota_per_sub"], 10, "10 类各 10 件")
+
     def test_视觉容量复用缓存可减少新调用(self):
         scope = {"subcategories": ["a", "b"]}
         cands = [{"visual_known": True} for _ in range(5)] + [{"visual_known": False}]
-        cap = visual.estimate_capacity(scope, cands, {"visual_used": 55}, self.cfg)
+        # 已被用了 55 件（额度显式 60）→ 剩 5 件，刚好够那 1 件新评
+        cap = visual.estimate_capacity(scope, cands, {"visual_used": 55},
+                                       dict(self.cfg, visual_call_limit=60))
         self.assertEqual(cap["reusable"], 5)
         self.assertEqual(cap["need_new"], 1)
         self.assertEqual(cap["remaining"], 5)

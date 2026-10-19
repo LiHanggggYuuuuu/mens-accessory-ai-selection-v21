@@ -34,7 +34,11 @@ DEFAULTS = {
     "concurrency_total": 3,
     "soft_time_limit_minutes": 15,
     "request_timeout_seconds": 30,
-    "visual_call_limit": 60,          # 视觉调用上限（件/批）
+    # 视觉评估上限（**件/批**，同一件重试或重复评估不额外占件额度）
+    # 2026-10-19 店主拍板 60 → 100：稳定模式（assess_stable, repeats=3）成本 ×3，
+    # 60 件实际只够 20 件做三次中位，覆盖不了 10 类 × 10 件深采样。
+    # 100 件 = 最多 300 次模型调用；覆盖 10 类 × 10 件、每件 3 次刚好用满。
+    "visual_call_limit": 100,
     "new_paid_budget": 0,             # 新增付费服务预算
     "max_retries": 2,
     "retry_backoff_seconds": [2, 4],
