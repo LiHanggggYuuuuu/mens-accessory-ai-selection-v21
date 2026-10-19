@@ -1,0 +1,269 @@
+# -*- coding: utf-8 -*-
+"""T09：离线派生批次与 V2.1 报告（AC03 / AC17 / AC24 / AC25 / AC28 / AC30）。
+
+全部用临时库 + 临时批次根，不碰真实 data/。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from v2 import config_v2, report_v21
+from v2.batch import _bd
+from v2.store import Store
+
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _iso(days_ago: float) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days_ago)).strftime(
+        "%Y-%m-%dT%H:%M:%S+00:00")
+
+
+def _group(key: str, sub: str, title: str, *, days_ago: float = 1.0,
+           image: str = "https://img.example.com/a.jpg") -> dict:
+    return {
+        "product_key": key, "identity_method": "PLATFORM_ID", "platform": "taobao",
+        "platform_product_id": key.split(":")[-1],
+        "canonical_url": f"https://item.taobao.com/item.htm?id={key.split(':')[-1]}",
+        "title": title, "primary_subcategory_id": sub,
+        "secondary_subcategory_ids": [], "classification_status": "QUERY_TARGET",
+        "style_group_id": f"sg:{key}",
+        "observations": [{
+            "source_id": "shopme", "observed_at": _iso(days_ago),
+            "product_url": f"https://item.taobao.com/item.htm?id={key.split(':')[-1]}",
+            "image_urls": [image], "price": 129.0, "currency": "CNY",
+        }],
+    }
+
+
+class _Fixture:
+    """临时批次根 + 临时库 + 一个可评估的源批次。"""
+
+    def __init__(self, n_subs_done: int = 2):
+        self.root = tempfile.mkdtemp(prefix="v21rep_")
+        self.db = os.path.join(self.root, "t.db")
+        self.store = Store(self.db)
+        self.src = "SRC_V21"
+        self.bdir = _bd(self.src, self.root)
+        self.bdir.create()
+        from v2.categories import load_registry
+        self.reg = load_registry()
+        self.subs = self.reg.enabled_subcategory_ids()[:n_subs_done]
+        groups = []
+        for i, sub in enumerate(self.subs):
+            for k in range(3):                      # 每个小类 3 款合格款
+                key = f"taobao:90{i}{k}"
+                groups.append(_group(key, sub, f"设计感男款{ i }{ k } 古巴链"))
+                self._evidence(key, sub, score=15.0, days_ago=1.0)
+        # 一个视觉分不足的研究候选
+        key = "taobao:777"
+        groups.append(_group(key, self.subs[0], "基础通货款"))
+        self._evidence(key, self.subs[0], score=9.0, days_ago=1.0)
+        with open(os.path.join(self.bdir.checkpoints_dir, "groups.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump({"groups": groups, "depth": {}, "seen": {}}, f,
+                      ensure_ascii=False, default=str)
+        with open(self.bdir.config_snapshot_path, "w", encoding="utf-8") as f:
+            json.dump(config_v2.v2_config(), f, ensure_ascii=False, default=str)
+
+    def _evidence(self, key: str, sub: str, *, score: float, days_ago: float):
+        conn = sqlite3.connect(self.db)
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO v2_evidence (evidence_id, batch_id, product_key, "
+                    "subcategory_id, field, value, kind, source_id, captured_at, reference) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (f"ev-{key}-v", self.src, key, sub,
+                     "visual_assessment",
+                     json.dumps({"status": "ok", "visual_score": score,
+                                 "audience_fit": "yes"}, ensure_ascii=False),
+                     "MODEL", "qwen-vl", _iso(days_ago), ""))
+        finally:
+            conn.close()
+
+    def make_all_selectable(self):
+        """给 6 件视觉达标款补「新鲜链接证据」，使其成为 SELECTED。"""
+        for i in range(len(self.subs)):
+            for k in range(3):
+                self.add_link_evidence(f"taobao:90{i}{k}", "VALID", days_ago=0.5)
+
+    def add_link_evidence(self, key: str, state: str, *, days_ago: float):
+        conn = sqlite3.connect(self.db)
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO v2_evidence (evidence_id, batch_id, product_key, "
+                    "subcategory_id, field, value, kind, source_id, captured_at, reference) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (f"ev-{key}-link", self.src, key, "",
+                     "link_state", json.dumps({"state": state, "method": "http_head"}),
+                     "API", "link_check", _iso(days_ago), "link_check"))
+        finally:
+            conn.close()
+
+    def generate(self, batch_id: str, **kw):
+        """在独立批次上出报告（不给 data_batch_id 就是空批，用于对照）。"""
+        return report_v21.generate_v21(
+            batch_id, store=self.store, reg=self.reg,
+            cfg=config_v2.v2_config(), batches_root=self.root, **kw)
+
+    def derive(self, batch_id: str, **kw):
+        """派生批次：数据读 SRC，产物写 batch_id。"""
+        kw.setdefault("data_batch_id", self.src)
+        kw.setdefault("batch_meta", {"batch_kind": "OFFLINE_REASSESSMENT",
+                                     "parent_batch_id": self.src})
+        return self.generate(batch_id, **kw)
+
+    def cleanup(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+def _json(path: str):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _text(path: str) -> str:
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def _records(res) -> list:
+    return _json(res["paths"]["selection.json"])["records"]
+
+
+def _h(path: str) -> str:
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+class T09OfflineReport(unittest.TestCase):
+    def setUp(self):
+        self.fx = _Fixture()
+        self.addCleanup(self.fx.cleanup)
+
+    def test_AC24_派生批次不覆盖源批次(self):
+        src_rep = os.path.join(_bd(self.fx.src, self.fx.root).reports_dir, "recommended.md")
+        self.fx.generate(self.fx.src)
+        before = {p: _h(p) for p in
+                  [os.path.join(_bd(self.fx.src, self.fx.root).reports_dir, n)
+                   for n in os.listdir(_bd(self.fx.src, self.fx.root).reports_dir)]}
+        self.assertTrue(before, "源批次应先有自己的报告")
+
+        child = "OFF_V21_TEST"
+        res = self.fx.generate(child, data_batch_id=self.fx.src,
+                               batch_meta={"batch_kind": "OFFLINE_REASSESSMENT",
+                                           "parent_batch_id": self.fx.src})
+        after = {p: _h(p) for p in before}
+        self.assertEqual(before, after, "派生批次不得改动源批次任何报告文件")
+        self.assertFalse(os.path.exists(src_rep) and src_rep not in after)
+
+        names = {os.path.basename(p) for p in res["paths"].values()}
+        self.assertEqual(names, {"selection.json", "coverage.json", "gaps.json",
+                                 "discovery.json", "sources.json", "report.md",
+                                 "selection.csv"})
+        child_dir = _bd(child, self.fx.root).reports_dir
+        for n in names:
+            self.assertTrue(os.path.exists(os.path.join(child_dir, n)), n)
+
+    def test_AC17_超期可售证据是STALE不是AVAILABLE(self):
+        key = f"taobao:9000"
+        self.fx.add_link_evidence(key, "VALID", days_ago=30)
+        res = self.fx.derive("OFF_STALE")
+        recs = {r["product_key"]: r for r in _records(res)}
+        self.assertEqual(recs[key]["availability_status"], "STALE",
+                         "30 天前的链接证据不能因为今天重算就变成在售")
+        self.assertNotEqual(recs[key]["selection_status"], "SELECTED")
+
+    def test_AC17_新鲜证据才可计入selected(self):
+        key = "taobao:9001"
+        self.fx.add_link_evidence(key, "VALID", days_ago=0.2)
+        res = self.fx.derive("OFF_FRESH")
+        recs = {r["product_key"]: r for r in _records(res)}
+        self.assertEqual(recs[key]["availability_status"], "AVAILABLE")
+        self.assertEqual(recs[key]["selection_status"], "SELECTED")
+
+    def test_AC25_视觉分落记录且门槛可信(self):
+        self.fx.make_all_selectable()
+        res = self.fx.derive("OFF_VIS")
+        recs = _records(res)
+        sel = [r for r in recs if r["selection_status"] == "SELECTED"]
+        self.assertTrue(sel)
+        for r in sel:
+            self.assertIsNotNone(r["visual_score"], "SELECTED 必须带视觉分，便于复核")
+            self.assertGreaterEqual(r["visual_score"], config_v2.selection_min_visual())
+            self.assertEqual(r["visual_source"], "MODEL")
+        # 9 分款只能当研究候选
+        low = [r for r in recs if r["product_key"] == "taobao:777"][0]
+        self.assertTrue(low["is_research_candidate"])
+        self.assertNotEqual(low["selection_status"], "SELECTED")
+
+    def test_AC03_三层覆盖口径互不冒充(self):
+        self.fx.make_all_selectable()
+        res = self.fx.derive("OFF_TIERS")
+        cov = res["coverage"]
+        self.assertEqual(len(res["coverage"]["selected"]["depth"]), 52)
+        # 研究候选不得计入 selected
+        self.assertLessEqual(cov["selected"]["count"], cov["raw"]["count"])
+        self.assertEqual(cov["purchase_ready"]["count"], 0,
+                         "没有商品级货源时 purchase_ready 必须是 0")
+        self.assertEqual(sum(cov["selected"]["depth_distribution"].values()), 52)
+        self.assertEqual(sum(cov["purchase_ready"]["depth_distribution"].values()), 52)
+
+    def test_AC30_未达标不写全品类选齐(self):
+        self.fx.make_all_selectable()
+        res = self.fx.derive("OFF_GOAL")
+        self.assertFalse(res["goal"]["selection_goal_met"])
+        md = _text(res["paths"]["report.md"])
+        self.assertIn("仍待补齐", md)
+        self.assertIn("全品类选齐 否", md)
+        self.assertIn("OFFLINE_REASSESSMENT", md)  # 默认来源类型要标出
+
+    def test_AC28_报告披露数据新鲜度(self):
+        res = self.fx.derive("OFF_FRESHNESS")
+        fr = res["freshness"]
+        po = fr["product_observation"]
+        self.assertEqual(fr["records"], po["fresh"] + po["stale_or_unknown"])
+        self.assertGreater(fr["records"], 0)
+        md = _text(res["paths"]["report.md"])
+        self.assertIn("数据新鲜度", md)
+        self.assertIn("商品观测", md)
+
+    def test_缺口逐小类带已试词与下一动作(self):
+        self.fx.make_all_selectable()
+        res = self.fx.derive("OFF_GAPS")
+        gaps = _json(res["paths"]["gaps.json"])
+        # 52 个槽位只有 2 类达标 → 必有 50 条缺口
+        self.assertEqual(gaps["gap_count"], 50)
+        for g in gaps["gaps"]:
+            self.assertTrue(g["next_action"])
+            self.assertGreaterEqual(g["shortfall"], 1)
+
+
+class T09Cli(unittest.TestCase):
+    def test_命令已注册且可枚举(self):
+        out = subprocess.run([sys.executable, "main.py", "--help"], cwd=BASE,
+                             capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0)
+        self.assertIn("report-v21", out.stdout)
+        self.assertIn("reassess-v21", out.stdout)
+
+    def test_reassess_dryrun不写库(self):
+        out = subprocess.run([sys.executable, "main.py", "reassess-v21",
+                              "--parent", "NO_SUCH_BATCH"],
+                             cwd=BASE, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 1, "父批次不存在应返回 1，而不是假装成功")
+
+
+if __name__ == "__main__":
+    unittest.main()

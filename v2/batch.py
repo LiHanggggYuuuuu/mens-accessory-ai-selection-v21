@@ -571,8 +571,13 @@ def analyze(batch_id: str, *, store: Store | None = None, reg: Registry | None =
             visual_map: dict | None = None, trend_index: dict | None = None,
             content_map: dict | None = None, quality_map: dict | None = None,
             batches_root: str | None = None, exemptions_path: str | None = None,
-            source_health: dict | None = None) -> dict:
-    """把采集结果转成评估与三份报告（不触发人工审核）。"""
+            source_health: dict | None = None, data_batch_id: str | None = None) -> dict:
+    """把采集结果转成评估与三份报告（不触发人工审核）。
+
+    `data_batch_id`：**离线派生批次**专用（V2.1 §13 / M4）。
+    给定时从该批次读采集结果、证据、货源、任务，却把报告写进 `batch_id` 自己的目录——
+    旧批次一行不改，也不会被新口径「追认」成新鲜在售（旧观测仍按 7 天规则判 STALE）。
+    """
     from . import pricing, reports, scoring, selection as sel21, taxonomy
     from .categories import load_registry
     from .coverage import (compute_coverage, compute_v21_coverage, gap_reasons,
@@ -583,15 +588,17 @@ def analyze(batch_id: str, *, store: Store | None = None, reg: Registry | None =
 
     store = store or Store()
     bdir = _bd(batch_id, batches_root)
+    # 派生批次：数据取自源批次，产物落在本批次目录（不覆盖源批次）
+    src_id = data_batch_id or batch_id
     cfg = cfg or _load_config_snapshot(bdir) or config_v2.v2_config()
     reg = reg or load_registry()
-    groups = load_groups(batch_id, batches_root)
-    tasks = store.list_tasks(batch_id)
+    groups = load_groups(src_id, batches_root)
+    tasks = store.list_tasks(src_id)
     # 证据库是唯一事实来源：调用方未显式传入时，从 v2_evidence 重建三个 map，
     # 避免「命令行重跑 analyze」把已补的证据悄悄丢掉。
     # link_map 一律经 link_trust 门禁（方法验收/有效期/撤销）裁决，INC-20261018。
     from . import link_trust
-    from_ev = load_maps_from_evidence(store, batch_id, cfg=cfg)
+    from_ev = load_maps_from_evidence(store, src_id, cfg=cfg)
     link_trust_notes: list = []
     if link_map is not None:
         link_map, ext_notes = link_trust.verify_external_link_map(link_map,
@@ -609,7 +616,7 @@ def analyze(batch_id: str, *, store: Store | None = None, reg: Registry | None =
     content_map = content_map or {}
     quality_map = quality_map or {}
     blocked = set(cfg.get("blocked_categories") or []) | set(reg.blocked)
-    offers = store.list_offers(batch_id)
+    offers = store.list_offers(src_id)
     offers_by_key: dict = {}
     for o in offers:
         offers_by_key.setdefault(o.get("product_key"), []).append(o)
@@ -654,7 +661,7 @@ def analyze(batch_id: str, *, store: Store | None = None, reg: Registry | None =
     from .identity import (DEDUP_CLUSTER_MERGED, DEDUP_SUSPECTED, DEDUP_UNIQUE,
                            style_cluster_key)
     evidence_by_key: dict = {}
-    for e in store.list_evidence(batch_id):
+    for e in store.list_evidence(src_id):
         evidence_by_key.setdefault(e.get("product_key"), []).append(e)
     cluster_subs: dict = {}
     cluster_n: dict = {}
@@ -864,6 +871,10 @@ def analyze(batch_id: str, *, store: Store | None = None, reg: Registry | None =
             # ---- 选款 / 货源 双状态（互不冒充）----
             "selection_status": sel_status,
             "selection_reason": sel_reason,
+            # 视觉分必须落记录：报告/CSV/审核都要能复核「凭什么过的 12 分」
+            "visual_score": visual_score,
+            "visual_source": sel.get("visual_source"),
+            "research_min_visual": sel.get("research_min_visual"),
             "selection_reasons": sel["selection_reasons"],
             "selection_rule_results": sel["rule_results"],
             "selection_rule_version": sel["rule_version"],
@@ -962,4 +973,7 @@ def analyze(batch_id: str, *, store: Store | None = None, reg: Registry | None =
             "counts": res["summary"]["counts"], "paths": paths,
             "coverage": {"plan_coverage": cvg["plan_coverage"],
                          "major_coverage": cvg["major_coverage"],
-                         "subcategory_meet_rate": cvg["subcategory_meet_rate"]}}
+                         "subcategory_meet_rate": cvg["subcategory_meet_rate"]},
+            # V2.1 报告引擎（report_v21）的输入：逐件记录 + 权威三层覆盖
+            "records": records, "coverage_v21": v21, "scope": scope,
+            "cfg": cfg, "data_batch_id": src_id}

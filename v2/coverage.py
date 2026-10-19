@@ -516,11 +516,22 @@ def compute_v21_coverage(records: list, scope: dict, cfg: dict | None = None, *,
         "confirmed_slot_count": expected_slots,
         "category_version": scope.get("category_version") or cfg.get("category_version"),
         "selection_policy_version": cfg.get("selection_policy_version"),
-        "raw": {"count": len({r.get("product_key") for r in kept}),
-                "depth": raw_depth,
-                "subcategories_covered": len([s for s in subs if raw_depth.get(s, 0) > 0]),
-                "depth_distribution": _dist(raw_depth),
-                "note": "搜到 ≠ 合格；同一商品多链接只算 1 件身份"},
+        "raw": {
+            # shortfall 只对 selected/purchase_ready 有意义：raw 有货不等于达标，
+            # 把 raw 缺口写进报告会诱导「补齐 raw 就算选齐」
+            **{k: v for k, v in _block(raw_depth, kept).items()
+               if k not in ("count", "shortfall", "total_shortfall")},
+            # raw 的「件数」是唯一**商品身份**，不是款式簇，也不是记录行数
+            "count": len({r.get("product_key") for r in kept}),
+            "cluster_count": len(_representatives(kept)),
+            # 未归类到已确认槽位的记录必须显式披露，不能被静默丢弃
+            "excluded_unscoped": len(records) - len(kept),
+            "excluded_subs": sorted({r.get("primary_subcategory_id") or "(空)"
+                                     for r in records
+                                     if (r.get("primary_subcategory_id") or "") not in set(subs)}),
+            "note": "搜到 ≠ 合格；同一商品多链接只算 1 件身份；"
+                    "未归类到已确认槽位的记录不计入任何小类",
+        },
         "selected": _block(sel_depth, selected_reps),
         "purchase_ready": _block(pur_depth, purchase_reps),
         # 差「可售复核」一步，**不计入** selected

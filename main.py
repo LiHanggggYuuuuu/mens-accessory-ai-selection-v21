@@ -521,6 +521,28 @@ def main():
     p_mig.add_argument("--no-backup", action="store_true", help="跳过备份（演练用，慎用）")
     p_mig.add_argument("--json", action="store_true")
 
+    p_v21 = sub.add_parser("report-v21",
+                           help="[V2.1] 三层覆盖报告（raw/合格选款/可采购，不发网络请求）")
+    p_v21.add_argument("--batch-id", required=True)
+    p_v21.add_argument("--data-batch-id", default=None,
+                       help="数据取自该批次，产物写在 --batch-id（派生批次用法）")
+    p_v21.add_argument("--discovery", default=None, help="新小类探索产物 JSON")
+    p_v21.add_argument("--exemptions", default=None, help="槽位豁免清单")
+    p_v21.add_argument("--use-current-cfg", action="store_true",
+                       help="用当前配置（默认沿用批次配置快照）")
+    p_v21.add_argument("--batches-root", default=None)
+    p_v21.add_argument("--db-path", default=None)
+    p_v21.add_argument("--json", action="store_true")
+
+    p_ras = sub.add_parser("reassess-v21",
+                           help="[V2.1] 离线派生批次（重算口径，不覆盖源批次）")
+    p_ras.add_argument("--parent", required=True, help="源批次 ID")
+    p_ras.add_argument("--batch-id", default=None, help="新批次 ID（默认 OFF_V21_<日期>）")
+    p_ras.add_argument("--discovery", default=None)
+    p_ras.add_argument("--exemptions", default=None)
+    p_ras.add_argument("--db-path", default=None)
+    p_ras.add_argument("--apply", action="store_true", help="真正执行（默认 dry-run）")
+
     args = ap.parse_args()
     handler = {
         "init-db": cmd_init_db,
@@ -545,6 +567,8 @@ def main():
         "publish": _v2_handler("cmd_publish"),
         "review-v2": _v2_handler("cmd_review"),
         "migrate": _v2_handler("cmd_migrate"),
+        "report-v21": _v2_handler("cmd_report_v21"),
+        "reassess-v21": _v2_handler("cmd_reassess_v21"),
     }[args.cmd]
     # 审查 G1（8/21）：透传 cmd 返回值 → sys.exit(main()) 承接退出码，
     # 门禁拒绝等失败场景 shell/CI/定时脚本可通过退出码感知（不再静默返回 0）

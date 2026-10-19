@@ -124,6 +124,7 @@ def build_v21_report(batch: dict, records: list, coverage: dict, *,
         "sources": health,
         "capacity": capacity or {},
         "budget": budget or {},
+        "freshness": freshness_summary(records, cfg),
         "config": {
             "selection_min_visual": config_v2.selection_min_visual(cfg),
             "research_min_visual": cfg.get("research_min_visual"),
@@ -138,6 +139,103 @@ def build_v21_report(batch: dict, records: list, coverage: dict, *,
     return payload
 
 
+def freshness_summary(records: list, cfg: dict) -> dict:
+    """数据新鲜度双栏：**商品观测**与**可售证据**是两件事，不能用一个「今天跑过」掩盖。
+
+    派生批次最容易踩的坑：今天重算口径 ⇒ 看起来像今天的批次，但商品标题/价格/图片
+    其实是 8 天前采集的。这里把两者分别计时，超期就直说超期。
+    """
+    days = int(cfg.get("selection_observation_valid_days", 7) or 7)
+    recs = records or []
+    n = len(recs) or 1
+    obs_fresh = sum(1 for r in recs if r.get("observation_fresh"))
+    stamps = [str(r.get("observed_at"))[:10] for r in recs if r.get("observed_at")]
+    avail_stamps = [str(r.get("availability_observed_at"))[:10]
+                    for r in recs if r.get("availability_observed_at")]
+    dist: dict = {}
+    for r in recs:
+        k = r.get("availability_status") or "UNKNOWN"
+        dist[k] = dist.get(k, 0) + 1
+    return {
+        "valid_days": days,
+        "records": len(recs),
+        "product_observation": {
+            "with_timestamp": len(stamps),
+            "missing_timestamp": len(recs) - len(stamps),
+            "fresh": obs_fresh,
+            "stale_or_unknown": len(recs) - obs_fresh,
+            "fresh_ratio": round(obs_fresh / n, 4),
+            "oldest": min(stamps) if stamps else None,
+            "newest": max(stamps) if stamps else None,
+            "verdict": ("EMPTY" if not recs else
+                        "FRESH" if obs_fresh == len(recs) else
+                        "STALE" if obs_fresh == 0 else "PARTIAL_STALE"),
+        },
+        "availability_evidence": {
+            "distribution": dist,
+            "fresh_evidence": dist.get("AVAILABLE", 0),
+            "newest": max(avail_stamps) if avail_stamps else None,
+            "note": "可售证据按自身 captured_at 判新鲜；超期一律 STALE，不因本次重算而复活",
+        },
+        "note": ("商品观测超期不影响「款式是否合格」的判定，但价格/库存/链接可能已变；"
+                 "上架前必须重新核验可售状态"),
+    }
+
+
+def generate_v21(batch_id: str, *, store=None, reg=None, cfg=None,
+                 data_batch_id: str | None = None, discovery_path: str | None = None,
+                 exemptions_path: str | None = None, batch_meta: dict | None = None,
+                 health: dict | None = None, batches_root: str | None = None) -> dict:
+    """一站式：评估 → 装配 → 落盘 7 份产物。**不覆盖任何其他批次**。
+
+    `data_batch_id` 给定时按派生批次处理：数据读源批次，产物写本批次目录。
+    """
+    from .batch import analyze, _bd
+    from .contract import capability_matrix
+    from .registry import load_sources
+    from .store import Store
+
+    store = store or Store()
+    bdir = _bd(batch_id, batches_root)
+    bdir.create()
+    if health is None:
+        try:
+            health = capability_matrix(load_sources())
+        except Exception:  # noqa: BLE001 — 注册表缺失不阻断离线评估
+            health = {}
+    res = analyze(batch_id, store=store, reg=reg, cfg=cfg,
+                  exemptions_path=exemptions_path, data_batch_id=data_batch_id,
+                  batches_root=batches_root)
+    cfg = cfg or res["cfg"]
+    scope = res.get("scope") or {}
+    records, coverage = res["records"], res["coverage_v21"]
+    src = data_batch_id or batch_id
+    meta = dict(batch_meta or {})
+    meta.setdefault("batch_id", batch_id)
+    meta.setdefault("majors", scope.get("majors"))
+    payload = build_v21_report(
+        meta, records, coverage,
+        discovery=discovery_from_pending(discovery_path, records, scope),
+        health=health, capacity=_capacity(records, scope, cfg),
+        budget=store.budget_state_v21(batch_id, cfg), cfg=cfg,
+        gaps=gap_details_from_tasks(store.list_tasks(src)))
+    paths = write_v21_reports(bdir, payload)
+    return {"batch_id": batch_id, "data_batch_id": src, "records": len(records),
+            "coverage": coverage, "goal": coverage.get("goal"),
+            "freshness": payload["freshness"], "capacity": payload["capacity"],
+            "budget": payload["budget"], "paths": paths}
+
+
+def _capacity(records: list, scope: dict, cfg: dict) -> dict:
+    """视觉容量检查：先报差额，不暗自提高额度、不降门槛。"""
+    from . import visual
+    candidates = [{"product_key": r.get("product_key"),
+                   "subcategory_id": r.get("subcategory_id"),
+                   "visual_known": r.get("visual_score") is not None}
+                  for r in (records or [])]
+    return visual.estimate_capacity(scope or {}, candidates, ledger={}, cfg=cfg)
+
+
 def _next_action(row: dict) -> str:
     if row["raw"] == 0:
         return "补词/换可用来源后重搜（当前该类无原始采集）"
@@ -146,6 +244,75 @@ def _next_action(row: dict) -> str:
     if row["research"] > 0 and row["selected"] == 0:
         return "研究候选视觉分不足 12，需人工复核或换款"
     return "继续补页/别名补搜，或等来源授权后扩量"
+
+
+# ---------------- 输入装配（T09）：把批次真实状态喂给报告 ----------------
+
+def gap_details_from_tasks(tasks: list) -> dict:
+    """逐小类的「已试词 / 已试来源 / 已翻页数 / 停止原因」，用于解释缺口而非猜缺口。"""
+    out: dict = {}
+    for t in tasks or []:
+        sid = t.get("subcategory_id")
+        if not sid:
+            continue
+        d = out.setdefault(sid, {"queries": [], "sources": [], "pages": 0, "reasons": []})
+        q = (t.get("query") or "").strip()
+        if q and q not in d["queries"]:
+            d["queries"].append(q)
+        src = t.get("source_id") or t.get("platform")
+        if src and src not in d["sources"]:
+            d["sources"].append(src)
+        pg = t.get("pagination")
+        if isinstance(pg, int):
+            d["pages"] = max(d["pages"], pg)
+        elif isinstance(pg, str) and pg.isdigit():
+            d["pages"] = max(d["pages"], int(pg))
+        code = t.get("error_code") or t.get("stop_reason")
+        if code and code not in d["reasons"]:
+            d["reasons"].append(str(code))
+    return out
+
+
+def observations_from_records(records: list) -> list:
+    """从评估记录截取探索校验所需的观测快照（不额外发请求）。"""
+    return [{"product_key": r.get("product_key"), "title": r.get("title"),
+             "platform": r.get("platform"), "url": r.get("product_url"),
+             "image_url": r.get("image_url"), "observed_at": r.get("observed_at")}
+            for r in (records or [])]
+
+
+def discovery_from_pending(path: str | None, records: list, scope: dict, *,
+                           executed: bool = False, blocked_reason: str | None = None,
+                           directions: list | None = None,
+                           remaining_directions: int = 0) -> dict:
+    """读品类发现产物 → 用**本批真实观测**复核供给，未达标不进候选池。
+
+    历史 `supply_count` 是抽取阶段的口径，不能直接当作「不同商品身份数」；
+    这里一律重算 distinct_products / distinct_styles / with_image。
+    """
+    from .discovery import discovery_summary, validate_discovery_proposal
+    raw: dict = {}
+    if path and os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            raw = {}
+    obs = observations_from_records(records)
+    props = []
+    for cand in (raw.get("new_candidates") or []):
+        v = validate_discovery_proposal(cand, obs, scope)
+        v["extractor_reason"] = cand.get("reason")
+        v["extractor_supply_count"] = cand.get("supply_count")
+        props.append(v)
+    if not (path and os.path.exists(path)):
+        # 没有产物 ≠ 没有新小类；只能说没跑
+        executed = executed and bool(raw)
+    return discovery_summary(props, executed=bool(executed or raw),
+                            blocked_reason=blocked_reason,
+                            directions=directions, remaining_directions=remaining_directions,
+                            scope=scope)
+
 
 
 def write_v21_reports(batch_dir, payload: dict) -> dict:
@@ -174,6 +341,7 @@ def write_v21_reports(batch_dir, payload: dict) -> dict:
                          "goal": payload["goal"],
                          "major_summary": payload["major_summary"],
                          "slots": payload["slots"],
+                         "freshness": payload.get("freshness"),
                          "config": payload["config"]})
     _w("gaps.json", {"schema_version": SCHEMA_VERSION,
                      "report_id": payload["report_id"],
@@ -239,6 +407,20 @@ def _render_md(p: dict) -> str:
                 f"共 {len(p['slots'])} 个已确认槽位；"
                 f"视觉门槛 {p['config']['selection_min_visual']:.0f}/20。", ""]
 
+    fr = p.get("freshness") or {}
+    if fr:
+        po = fr.get("product_observation") or {}
+        ae = fr.get("availability_evidence") or {}
+        out += ["### 数据新鲜度（商品观测 ≠ 可售证据）", "",
+                "| 项目 | 情况 |", "|---|---|",
+                f"| 商品观测 | {po.get('fresh', 0)}/{fr.get('records', 0)} 件在 "
+                f"{fr.get('valid_days')} 天内；最早 {po.get('oldest') or '-'}，"
+                f"最新 {po.get('newest') or '-'}（{po.get('verdict')}） |",
+                f"| 可售证据 | 有效 {ae.get('fresh_evidence', 0)} 件，"
+                f"最新核验 {ae.get('newest') or '-'}；分布 "
+                + "、".join(f"{k}:{v}" for k, v in (ae.get("distribution") or {}).items()) + " |",
+                "", f"> {fr.get('note', '')}", ""]
+
     goal = p.get("goal") or {}
     out += ["## 二、大类 × 槽位矩阵", ""]
     by_major: dict = {}
@@ -293,11 +475,14 @@ def _render_md(p: dict) -> str:
     out += ["", "## 六、容量与预算", ""]
     cap = p.get("capacity") or {}
     if cap:
-        out.append(f"- 视觉：目标 {cap.get('target_visual_evals', 0)} 次，"
-                   f"可复用 {cap.get('reusable', 0)} 次，"
-                   f"需新增 {cap.get('need_new', 0)} 次，"
-                   f"剩余额度 {cap.get('remaining', 0)} 次，"
-                   f"缺口 {cap.get('shortfall', 0)} 次")
+        out.append(f"- 视觉：目标 {cap.get('target_visual_evals', 0)} 次；"
+                   f"已有视觉证据 {cap.get('reusable', 0)} 件（不占新额度）；"
+                   f"仍需新评 {cap.get('need_new', 0)} 件；"
+                   f"剩余额度 {cap.get('remaining', 0)} 次；"
+                   f"缺口 {cap.get('shortfall', 0)} 次 → `{cap.get('verdict')}`")
+        if cap.get("shortfall"):
+            out.append(f"  - {cap.get('note')}（每小类先拨 "
+                       f"{cap.get('fair_quota_per_sub', 0)} 次，超出部分留待追加预算或人工复核）")
     bud = p.get("budget") or {}
     if bud:
         out.append(f"- 请求账本：总量 {bud.get('total', 0)}，已用 {bud.get('used', 0)}，"

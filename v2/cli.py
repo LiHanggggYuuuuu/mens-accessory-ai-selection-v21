@@ -458,6 +458,69 @@ def cmd_review(args) -> int:
     return EXIT_OK
 
 
+def cmd_report_v21(args) -> int:
+    """report-v21：按 V2.1 口径重出三层覆盖报告（不发网络请求）。
+
+    写进 `--batch-id` 自己的 reports 目录；给定 `--data-batch-id` 时数据读该批次，
+    产物仍落在 `--batch-id`（派生批次用法，旧批次一行不改）。
+    """
+    from . import config_v2, report_v21
+    from .batch import _bd
+    from .store import Store
+    as_json = bool(getattr(args, "json", False))
+    batch_id = args.batch_id
+    try:
+        bdir = _bd(batch_id, getattr(args, "batches_root", None))
+        bdir.create()
+        store = Store(getattr(args, "db_path", None))
+        res = report_v21.generate_v21(
+            batch_id, store=store,
+            cfg=None if not getattr(args, "use_current_cfg", False)
+            else config_v2.v2_config(),
+            data_batch_id=getattr(args, "data_batch_id", None),
+            discovery_path=getattr(args, "discovery", None),
+            exemptions_path=getattr(args, "exemptions", None))
+    except Exception as exc:  # noqa: BLE001
+        _log(f"V2.1 报告失败: {type(exc).__name__}: {exc}")
+        return EXIT_ERROR
+    cov = res["coverage"]
+    out = {
+        "batch_id": batch_id, "data_batch_id": res["data_batch_id"],
+        "records": res["records"],
+        "tiers": {k: (cov.get(k) or {}).get("count") for k in
+                  ("raw", "selected", "purchase_ready",
+                   "qualified_pending_availability", "research_candidates")},
+        "distribution": {"selected": (cov.get("selected") or {}).get("depth_distribution"),
+                         "purchase_ready": (cov.get("purchase_ready") or {}).get("depth_distribution")},
+        "goal": cov.get("goal"),
+        "freshness": res["freshness"].get("product_observation"),
+        "paths": res["paths"],
+    }
+    _emit(out, as_json)
+    return EXIT_OK if (cov.get("goal") or {}).get("selection_goal_met") else EXIT_PARTIAL
+
+
+def cmd_reassess_v21(args) -> int:
+    """reassess-v21：离线派生批次——只重算口径，不发请求、不覆盖源批次。"""
+    here = __file__.rsplit("v2", 1)[0]
+    import os
+    import subprocess
+    script = os.path.join(here, "scripts", "offline_reassess_v21.py")
+    cmd = ["python", script, "--parent", args.parent]
+    if args.batch_id:
+        cmd += ["--batch-id", args.batch_id]
+    if getattr(args, "db_path", None):
+        cmd += ["--db-path", args.db_path]
+    if getattr(args, "discovery", None):
+        cmd += ["--discovery", args.discovery]
+    if getattr(args, "exemptions", None):
+        cmd += ["--exemptions", args.exemptions]
+    if getattr(args, "apply", False):
+        cmd.append("--apply")
+    sys.stdout.flush()
+    return subprocess.call(cmd)
+
+
 def cmd_migrate(args) -> int:
     """老库增量迁移：--dry-run / --apply / --verify / --rollback-info。"""
     from . import migrate
