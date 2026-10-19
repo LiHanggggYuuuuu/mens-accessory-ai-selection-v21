@@ -7,7 +7,10 @@
 
 导出时如实标注两件事：
 1. 链接活性从未核验（V1 阶段没有活性门禁，且静态页无法可靠判别）；
-2. 去重 + 标记价格带外（店主定位 ¥50-300）。
+2. 去重 +（仅在配置启用价带时）标注价位参考。
+
+价带口径（2026-10-19 修正）：店主现行配置 `price_band=None`（明确停用价位上限），
+因此本脚本默认**不按价带判定「不合定位」**，只统计各价位件数供对照。
 
 用法：python scripts/export_legacy_batch.py --batch-id W20260917
 """
@@ -36,7 +39,6 @@ MAJOR_OF = {
     "颈巾方巾": ["方巾", "方巾男"],
 }
 SUB_TO_MAJOR = {s: m for m, subs in MAJOR_OF.items() for s in subs}
-BAND = (50.0, 300.0)
 
 
 def main() -> int:
@@ -45,6 +47,16 @@ def main() -> int:
     ap.add_argument("--db", default=os.path.join(BASE, "data", "selection.db"))
     ap.add_argument("--out", default="")
     a = ap.parse_args()
+
+    # 价带只在配置显式启用时才有意义（现行配置为 None，停用价位上限）
+    from v2.config_v2 import v2_config
+    _band = v2_config().get("price_band")
+    BAND = None
+    if _band:
+        try:
+            BAND = (float(_band[0]), float(_band[1]))
+        except (TypeError, ValueError, IndexError):
+            BAND = None
 
     conn = sqlite3.connect(a.db)
     conn.row_factory = sqlite3.Row
@@ -83,9 +95,16 @@ def main() -> int:
         d = m.group(1) if m else "无链接"
         dom[d] = dom.get(d, 0) + 1
     n_xhs = sum(v for k, v in dom.items() if "xiaohongshu" in k or "xhslink" in k)
-    n_band = sum(1 for r in uniq if BAND[0] <= float(r.get("price") or 0) <= BAND[1])
+    n_band = (sum(1 for r in uniq if BAND[0] <= float(r.get("price") or 0) <= BAND[1])
+              if BAND else None)
     costs = [float(r["sourcing_cost"]) for r in uniq if r.get("sourcing_cost") is not None]
     n_cheap = sum(1 for x in costs if x < 5)
+    if BAND:
+        price_line = (f"> - 价格：{n_band}/{len(uniq)} 件落在配置价带 "
+                      f"¥{BAND[0]:.0f}-{BAND[1]:.0f} 内（该价带来自配置，非本脚本设定）；")
+    else:
+        price_line = ("> - 价格：现行配置已停用价位上限（price_band=None），"
+                      "本清单**不按价位判定不合定位**；")
 
     out = [
         f"# 历史已审清单（{a.batch_id}）— 覆盖全大类",
@@ -98,7 +117,7 @@ def main() -> int:
         "> ⚠️ **这份清单只用于对照「以前的覆盖广度」，不能直接当推荐下单。实测数据质量：**",
         f"> - 链接：{n_xhs} 条是**小红书/不可购买页面**，其余为淘宝链接；"
         "且这批从未做过链接活性核验（你反馈过「点开显示下架」，这批同样有风险）；",
-        f"> - 价格：只有 {n_band}/{len(uniq)} 件落在你的 ¥50-300 定位带内；",
+        price_line,
         f"> - 进货价：{n_cheap}/{len(costs)} 件低于 ¥5（品类级估算，不是逐件货源），"
         "所以毛利普遍虚高，实际利润必须重新核；",
         "",
@@ -116,7 +135,7 @@ def main() -> int:
             out.append(f"### {cat}（{len(items)} 件）")
             for r in items:
                 price = r.get("price") or 0
-                flag = "" if BAND[0] <= price <= BAND[1] else " ⚠️价带外"
+                flag = "" if (not BAND or BAND[0] <= price <= BAND[1]) else " ⚠️价带外"
                 out.append(
                     f"- {r.get('product_name') or '(无标题)'}｜¥{price}{flag}"
                     f"｜成本 {r.get('sourcing_cost')}｜分 {r.get('total_score')}"

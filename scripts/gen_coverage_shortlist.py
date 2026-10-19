@@ -3,15 +3,17 @@
 
 为什么需要它：正式 BUY 要求「每件都有 1688 货源 + 货源链接人工核验」，
 而本轮只有 27 件有货源 → 只剩 7 件 BUY，店主感知是「不如以前 Shopme 那版覆盖全」。
-但 V2 数据本身够：严格剔除后仍有 170 件、覆盖 42/52 个小类。
+但 V2 数据本身够：严格剔除后仍有几百件、覆盖 50+/52 个小类。
 
 因此本清单是**选品候选**，不是可下单推荐：
-- 已剔除：无小类（英文标题未分类）、明确女款、学生/情侣款、硬性客群不符、
-          价格带外（¥30-400 之外）、无视觉分
+- 已剔除：无小类（英文标题未分类）、明确女款、学生/情侣款、硬性客群不符、无视觉分
+- **价格过滤默认关闭**（2026-10-19 修正）：主配置 `price_band=None`，本脚本不再暗设
+  ¥30-400 或 ¥50-300。只有显式传 `--price-band a,b` 才按价带过滤，并在输出里标注。
 - 每小类按视觉分取前 N（默认 5）
 - 标注该件是否已有 1688 货源；没有的标「货源待匹配」
 
 用法：python scripts/gen_coverage_shortlist.py --batch-id FULL_20261011 --per-sub 5
+      python scripts/gen_coverage_shortlist.py --batch-id X --price-band 30,400  # 仅做对照实验
 """
 from __future__ import annotations
 
@@ -38,19 +40,41 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--batch-id", default="FULL_20261011")
     ap.add_argument("--per-sub", type=int, default=5)
-    ap.add_argument("--price-band", default="30,400")
-    ap.add_argument("--min-visual", type=float, default=8.0)
+    ap.add_argument("--price-band", default="",
+                    help="显式价带 a,b（默认空=遵循配置 price_band=None，不做价格过滤）")
+    ap.add_argument("--min-visual", type=float, default=None,
+                    help="视觉分门槛（默认读配置 buy_min_visual，未配置则 0=不限）")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
 
     from v2.categories import load_registry
-    from v2 import scoring
+    from v2 import scoring, config_v2
 
+    cfg = config_v2.v2_config()
     reg = load_registry()
     summ_path = os.path.join(BASE, "data", "batches", a.batch_id, "reports", "summary.json")
     with open(summ_path, "r", encoding="utf-8") as f:
         summ = json.load(f)
-    lo, hi = (float(x) for x in a.price_band.split(","))
+
+    # 价格带：命令行显式给 > 批次快照 > 主配置；三者都没有 = 不过滤
+    band_raw = (a.price_band or "").strip()
+    band_src = "命令行"
+    if not band_raw:
+        snap_band = (summ.get("config_snapshot") or {}).get("price_band") \
+            if isinstance(summ.get("config_snapshot"), dict) else None
+        cfg_band = cfg.get("price_band")
+        band_raw = snap_band or cfg_band or ""
+        band_src = "批次快照/主配置"
+    lo = hi = None
+    if band_raw:
+        try:
+            lo, hi = (float(x) for x in str(band_raw).split(","))
+        except ValueError:
+            print(f"价带格式非法：{band_raw}（应为 a,b）", file=sys.stderr)
+            return 2
+    min_visual = a.min_visual
+    if min_visual is None:
+        min_visual = float(cfg.get("buy_min_visual") or 0)
 
     kept, dropped = [], {}
     for p in summ["products"]:
@@ -77,14 +101,14 @@ def main() -> int:
         if price is None:
             drop("无价格")
             continue
-        if not (lo <= price <= hi):
+        if lo is not None and not (lo <= price <= hi):
             drop(f"价格带外（<{lo:.0f} 或 >{hi:.0f}）")
             continue
         if vis is None:
             drop("无视觉分")
             continue
-        if vis < a.min_visual:
-            drop(f"视觉分<{a.min_visual:.0f}")
+        if vis < min_visual:
+            drop(f"视觉分<{min_visual:.0f}")
             continue
         kept.append(p)
 
@@ -107,7 +131,10 @@ def main() -> int:
         f"- 已剔除：{('；'.join(f'{k} {v} 件' for k, v in sorted(dropped.items(), key=lambda x: -x[1])))}",
         f"- 入选：**{len(kept)} 件**，覆盖 **{len(by_major)}/{len(MAJOR_ORDER)} 大类**、"
         f"**{len(by_sub)}/{len(reg.enabled_subcategory_ids())} 小类**（每类取视觉分前 {a.per_sub}）",
-        f"- 价格带：¥{lo:.0f}-{hi:.0f}｜视觉分门槛 ≥{a.min_visual:.0f}",
+        (f"- 价格过滤：¥{lo:.0f}-{hi:.0f}（来源：{band_src}）" if lo is not None
+         else "- 价格过滤：**未启用**（遵循配置 price_band=None，任一价位都可能是合格款）"),
+        f"- 视觉分门槛：≥{min_visual:.0f}"
+        + ("（配置 buy_min_visual）" if a.min_visual is None else "（命令行指定）"),
         (f"- 缺口小类（这批数据质检后无合格候选）：{'、'.join(missing_subs)}"
          if missing_subs else "- 全部小类均有候选"),
         "",

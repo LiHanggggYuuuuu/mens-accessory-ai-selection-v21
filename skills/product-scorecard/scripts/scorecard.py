@@ -285,7 +285,7 @@ def main():
         uncertainty = sum(_DIM_FULL[d] for d in missing_dims if d in _DIM_FULL) / 2
         total = t_score + c_score + pr_score + co_score + v_score + rp_score
 
-        # 系统审查 2.1：店主偏好接线（拒绝风格降视觉分 / 拒绝描述词降权 / 价位带降权）
+        # 系统审查 2.1：店主偏好接线（拒绝风格降视觉分 / 拒绝描述词降权；价带降权已于 8-21 移除）
         style_tag = (visual or {}).get("style_tag")
         v_score, v_note, total, pref_notes = owner_preference_adjust(
             name, style_tag, price_f, v_score, v_note, total)
