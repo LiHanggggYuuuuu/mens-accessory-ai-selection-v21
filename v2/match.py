@@ -98,3 +98,130 @@ def title_similarity(a: str, b: str) -> float:
     if not ga or not gb:
         return 0.0
     return round(len(ga & gb) / len(ga | gb), 3)
+
+
+# ============================================================================
+# V2.1 货源匹配判定（PRD V2.1 §5.3/§9，T07 / AC14 / AC15）
+# ============================================================================
+
+SOURCING_UNKNOWN = "UNKNOWN"
+SOURCING_POSSIBLE = "POSSIBLE_MATCH"
+SOURCING_CONFIRMED = "CONFIRMED"
+SOURCING_UNAVAILABLE = "UNAVAILABLE"
+
+REASON_NO_OFFER = "NO_PRODUCT_GRADE_OFFER"
+REASON_EXPIRED = "OFFER_EXPIRED"
+REASON_LINK_UNVERIFIED = "SOURCING_LINK_NOT_VERIFIED"
+REASON_LINK_INVALID = "SOURCING_LINK_INVALID"
+
+
+def _parse(ts):
+    from datetime import datetime, timezone
+    if not ts:
+        return None
+    s = str(ts).strip().replace("Z", "+00:00")
+    for fmt in (None, "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            d = datetime.fromisoformat(s) if fmt is None else datetime.strptime(s, fmt)
+            return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def assess_sourcing_match(product: dict, offer: dict | None,
+                          evidence: list | None = None, *, cfg: dict | None = None,
+                          now: str | None = None) -> dict:
+    """判定「这份货源能否支撑这件商品」——不发请求，只按已有证据定级。
+
+    关键区分（AC15）：标题相似 / AI 判同款 → 只能 POSSIBLE_MATCH，
+    **不能**支撑商品级利润；类目最低价只是 CATEGORY_REFERENCE。
+    """
+    from datetime import datetime, timedelta, timezone
+    cfg = cfg or {}
+    valid_days = int(cfg.get("offer_valid_days", 7))
+    nd = _parse(now) or datetime.now(timezone.utc)
+    evidence = evidence or []
+    target_key = product.get("product_key")
+
+    if not offer:
+        return {"sourcing_status": SOURCING_UNKNOWN, "match_level": None,
+                "reasons": [REASON_NO_OFFER], "can_use_for_margin": False,
+                "offer_expired": False, "evidence_type": None}
+
+    ident = bool(offer.get("product_key") and target_key
+                 and str(offer.get("product_key")) == str(target_key))
+    ev_type = (offer.get("evidence_type")
+               or (offer.get("payload") or {}).get("evidence_type") or "")
+    if not ev_type:
+        if str(offer.get("sku") or "").strip():
+            ev_type = EV_SKU_OBSERVED
+        elif str(offer.get("spec") or "").strip():
+            ev_type = EV_SPEC_OBSERVED
+        elif offer.get("owner_confirmed"):
+            ev_type = EV_OWNER_CONFIRMED
+        elif offer.get("product_key"):
+            ev_type = EV_TITLE_SIMILARITY     # 只有身份关联、没有规格 = 弱证据
+        else:
+            ev_type = EV_KEYWORD_CATEGORY
+
+    level, why, downgraded = verify_declared_level(
+        offer.get("match_level"), evidence_type=ev_type,
+        has_product_identity=bool(ident or offer.get("product_key")),
+        sku=str(offer.get("sku") or ""), spec=str(offer.get("spec") or ""))
+
+    reasons = [why] if why else []
+    if downgraded:
+        reasons.append("DECLARED_LEVEL_DOWNGRADED")
+    if ev_type == EV_KEYWORD_CATEGORY:
+        reasons.append("CATEGORY_REFERENCE_NOT_PRODUCT_COST")
+
+    captured = offer.get("captured_at")
+    expired = False
+    d = _parse(captured)
+    if d is not None and (nd - d) > timedelta(days=valid_days):
+        expired = True
+        reasons.append(REASON_EXPIRED)
+    if offer.get("valid_until"):
+        vu = _parse(offer.get("valid_until"))
+        if vu is not None and vu < nd:
+            expired = True
+            if REASON_EXPIRED not in reasons:
+                reasons.append(REASON_EXPIRED)
+
+    link_state = str(offer.get("sourcing_link_state") or "").upper()
+    if link_state == "INVALID":
+        reasons.append(REASON_LINK_INVALID)
+        return {"sourcing_status": SOURCING_UNAVAILABLE, "match_level": level,
+                "reasons": reasons, "can_use_for_margin": False,
+                "offer_expired": expired, "evidence_type": ev_type,
+                "downgraded": downgraded}
+
+    product_grade = level in PRODUCT_GRADE
+    spec_known = bool(str(offer.get("spec") or "").strip()
+                      or offer.get("moq") not in (None, "", "None"))
+    if not product_grade:
+        status = (SOURCING_POSSIBLE if level == MATCH_POSSIBLE else SOURCING_UNKNOWN)
+    elif expired:
+        status = SOURCING_POSSIBLE
+    elif link_state == "VALID" and spec_known:
+        status = SOURCING_CONFIRMED
+    else:
+        status = SOURCING_POSSIBLE
+        if link_state != "VALID":
+            reasons.append(REASON_LINK_UNVERIFIED)
+        if not spec_known:
+            reasons.append("SPEC_OR_MOQ_UNKNOWN")
+
+    return {
+        "sourcing_status": status,
+        "match_level": level,
+        "evidence_type": ev_type,
+        "reasons": reasons,
+        "downgraded": downgraded,
+        "offer_expired": expired,
+        # 只有 CONFIRMED 才能进商品级利润；POSSIBLE 只能做参考
+        "can_use_for_margin": status == SOURCING_CONFIRMED,
+        "link_verified": link_state == "VALID",
+        "spec_known": spec_known,
+    }

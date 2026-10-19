@@ -146,6 +146,50 @@ def propose_style_group(title: str | None, image_url: str | None = None) -> str 
     return "sg:ttl:" + stable_hash(nt)
 
 
+# ---------- 款式簇与去重（PRD V2.1 §6.3 / AC04 / AC05） ----------
+
+DEDUP_UNIQUE = "UNIQUE"
+DEDUP_CLUSTER_MERGED = "CLUSTER_MERGED"
+DEDUP_SUSPECTED = "SUSPECTED_DUPLICATE"
+DEDUP_UNRESOLVED = "UNRESOLVED"
+
+# 颜色/尺码是同一款式的变体，不构成新款式（AC04：3 个颜色不能凑 3 款）
+_COLOR_RE = re.compile(
+    r"(玫瑰金|古银|做旧银|枪黑|彩金|钛钢|钛合金|"
+    r"黑|白|银|金|蓝|红|绿|紫|粉|棕|咖啡|灰|橙|黄)\s*色?")
+_SIZE_RE = re.compile(r"\d+(\.\d+)?\s*(mm|cm|号|码|寸|inch|in)\b", re.I)
+
+
+def style_cluster_key(title: str | None, image_url: str | None = None) -> str | None:
+    """款式簇键：同一设计的不同颜色/尺码/链接应落进同一簇。
+
+    优先用「去掉颜色/尺码后的归一标题」；标题过短时退回图片哈希。
+    标题文本完全相同 ≠ 商品身份相同（身份仍由 product_key 决定），
+    这里只服务于**计数去重**，不替代身份。
+    """
+    nt = normalize_title(title)
+    nt = _SIZE_RE.sub("", nt)
+    nt = _COLOR_RE.sub("", nt)
+    nt = re.sub(r"[\s\-_]+", "", nt)
+    if len(nt) >= 4:
+        return "sg:ttl:" + stable_hash(nt)
+    if image_url:
+        return "sg:img:" + stable_hash(canonical_url(image_url) or image_url)
+    return None
+
+
+def dedupe_clusters(records: list) -> dict:
+    """按款式簇聚合计数，返回 {cluster_id: [product_key...]} 与代表款。
+
+    未解析（cluster 为 None）的记录按 product_key 各自独立，不合并。
+    """
+    clusters: dict = {}
+    for r in records:
+        cid = r.get("style_cluster_id") or ("pk:" + str(r.get("product_key")))
+        clusters.setdefault(cid, []).append(r.get("product_key"))
+    return clusters
+
+
 @dataclass
 class Observation:
     """商品观察（可多源、多时间共存）。"""

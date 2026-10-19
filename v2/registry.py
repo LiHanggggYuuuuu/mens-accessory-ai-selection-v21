@@ -67,6 +67,10 @@ SOURCE_DEFS = [
         "authorization_notes": "用户有权使用的数据及来源说明；首要实现，可独立完成离线闭环",
         "adapter_version": "v2.0",
         "live_probe": None,
+        "implementation_status": "IMPLEMENTED",
+        "auth_status": "LOCAL_OK",
+        "live_verified": True,
+        "auth_note": "本地文件导入，无需外部授权；由测试与真实批次验证",
     },
     {
         "source_id": "shopme",
@@ -88,6 +92,11 @@ SOURCE_DEFS = [
         "live_probe": {"kind": "node_script", "script": "scripts/shopme_fetch.mjs",
                        "args": ["probe"], "timeout": 60},
         "credentials_required": False,
+        "implementation_status": "IMPLEMENTED",
+        "auth_status": "AUTH_REQUIRED",
+        "live_verified": False,
+        "auth_note": ("API 申请邮件已于 2026-10-19 发出（navi@shopmeagent.com），等待官方回复；"
+                      "官方 /mcp/goods/* 需 API key，未取得前标 AUTH_REQUIRED，不重试、不探测替代入口"),
     },
     {
         "source_id": "alibaba_1688",
@@ -104,9 +113,18 @@ SOURCE_DEFS = [
         "authorization_notes": "需 AK 与所需能力的小样本测试通过后方可激活；本次未配置凭证",
         "adapter_version": "v2.0",
         "live_probe": {"kind": "http", "url": "https://openapi.1688.com/", "method": "GET"},
+        "implementation_status": "IMPLEMENTED",
+        "auth_status": "LOCAL_OK",
+        "live_verified": True,
+        "auth_note": ("货源搜索 CLI 已实测可用（2026-10-19 共 26 次查询，返回价格/销量/好评率/类目）；"
+                      "能力缺口：无图片、无分页参数；商品发现角色保持关闭"),
     },
     {
         "source_id": "taobao_union",
+        "implementation_status": "DECLARED",
+        "auth_status": "AUTH_REQUIRED",
+        "live_verified": False,
+        "auth_note": "需联盟凭证与真实响应验证；未接通前不计入跨平台覆盖",
         "provider": "淘宝联盟（推广者物料搜索）",
         "enabled": False,
         "roles": [ROLE_SEARCH],
@@ -122,6 +140,10 @@ SOURCE_DEFS = [
     },
     {
         "source_id": "jd_union",
+        "implementation_status": "DECLARED",
+        "auth_status": "AUTH_REQUIRED",
+        "live_verified": False,
+        "auth_note": "需联盟凭证与真实响应验证；未接通前不计入跨平台覆盖",
         "provider": "京东联盟（JD Union）",
         "enabled": False,
         "roles": [ROLE_SEARCH],
@@ -137,6 +159,10 @@ SOURCE_DEFS = [
     },
     {
         "source_id": "pdd_union",
+        "implementation_status": "DECLARED",
+        "auth_status": "AUTH_REQUIRED",
+        "live_verified": False,
+        "auth_note": "需联盟凭证与真实响应验证；未接通前不计入跨平台覆盖",
         "provider": "多多进宝（拼多多联盟）",
         "enabled": False,
         "roles": [ROLE_SEARCH],
@@ -168,6 +194,10 @@ SOURCE_DEFS = [
         "timeout_seconds": 30,
         "authorization_notes": ("需校验访问方式、响应、货币单位、图片与链接；体检通过后启用。"
                                "实测：仅返回货源报价（CATEGORY_REFERENCE 级），不产出候选商品"),
+        "implementation_status": "PARTIAL",
+        "auth_status": "LOCAL_OK",
+        "live_verified": False,
+        "auth_note": "免鉴权可访问，但只返回品类参考报价；不具备商品发现能力",
         "adapter_version": "v2.0",
         "live_probe": {"kind": "http", "url": "https://www.yiwugo.com/", "method": "GET"},
     },
@@ -207,6 +237,13 @@ class Source:
     # 是否**必须**有凭证才能在线体检。免鉴权来源（如 Shopme 的降级通道、义乌购）
     # 缺 Key 也应照常探针；只有真正需要授权的来源才在体检阶段直接判 AUTH_REQUIRED。
     credentials_required: bool = True
+    # V2.1：把「已实现」「已授权」「已实测接通」拆成三个独立字段（PRD §8.1/§8.3）。
+    # 代码写完 != 有授权 != 在线验证过；只用一个 COMPLETED 会把三件事混成一件。
+    implementation_status: str = "DECLARED"   # DECLARED / IMPLEMENTED / PARTIAL
+    auth_status: str = "UNKNOWN"              # AUTHORIZED / AUTH_REQUIRED / LOCAL_OK / UNKNOWN
+    live_verified: bool = False
+    checked_at: str | None = None
+    auth_note: str = ""
 
     def has_credentials(self) -> bool:
         if not self.credential_env_names:

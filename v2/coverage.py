@@ -402,3 +402,176 @@ def three_tier_coverage(records: list, reg: Registry, target: int = 3) -> dict:
             for s in SOURCING_STATUSES},
     }
 
+
+
+# ============================================================================
+# V2.1 三层覆盖（PRD V2.1 §5.4，T03）
+# ============================================================================
+
+def _tier_of(record: dict, *, status: str, field: str = "selection_status") -> bool:
+    return (record.get(field) or "").upper() == status
+
+
+def _representatives(records: list) -> dict:
+    """按款式簇选代表款：同簇只留 product_key 最小的一件（稳定可复现）。
+
+    `dedup_status == UNRESOLVED` 的记录（簇键缺失）各自独立，不合并。
+    """
+    reps: dict = {}
+    for r in records:
+        cid = r.get("style_cluster_id") or ("pk:" + str(r.get("product_key")))
+        cur = reps.get(cid)
+        if cur is None or str(r.get("product_key")) < str(cur.get("product_key")):
+            reps[cid] = r
+    return reps
+
+
+def compute_v21_coverage(records: list, scope: dict, cfg: dict | None = None, *,
+                         exemptions: list | None = None) -> dict:
+    """按**筛选后的合格款**重算三层覆盖（PRD §5.4 / AC03 / AC26 / AC30）。
+
+    - raw_count[c]：小类 c 的唯一商品身份数（含未通过选款的真实记录）
+    - selected_count[c]：满足 §5.2 的**唯一款式**数（同簇只计 1，主小类归属）
+    - purchase_ready_count[c]：其中满足 §5.3 的款式数
+    - 另列 qualified_pending_availability / research_candidates：
+      它们是「差一步」的款式，**不计入** selected，避免用它们冒充达标。
+    """
+    from . import config_v2
+    cfg = cfg or config_v2.v2_config()
+    target = int(cfg.get("target_per_subcategory", 3))
+    subs = list(scope.get("subcategories") or [])
+    majors = dict(scope.get("majors") or {})
+    sub_to_major = {s: m for m, ss in majors.items() for s in ss}
+    expected_slots = len(subs)
+
+    # 只认主小类；空/未知小类不覆盖任何类（AC02）
+    kept = [r for r in records if (r.get("primary_subcategory_id") or "") in set(subs)]
+    raw_ids: dict = {}
+    for r in kept:
+        raw_ids.setdefault(r["primary_subcategory_id"], set()).add(r.get("product_key"))
+
+    reps = _representatives(kept)
+    selected_reps = [r for r in reps.values()
+                     if _tier_of(r, status=SELECTED)]
+    purchase_reps = [r for r in selected_reps
+                     if (r.get("sourcing_status") or "").upper() == SOURCING_CONFIRMED]
+    pending_reps = [r for r in reps.values() if r.get("qualified_pending_availability")]
+    research_reps = [r for r in reps.values() if r.get("is_research_candidate")]
+
+    def _depth(rows: list) -> dict:
+        d = {s: 0 for s in subs}
+        for r in rows:
+            sid = r.get("primary_subcategory_id")
+            if sid in d:
+                d[sid] += 1
+        return d
+
+    raw_depth = {s: len(raw_ids.get(s) or ()) for s in subs}
+    sel_depth = _depth(selected_reps)
+    pur_depth = _depth(purchase_reps)
+    pend_depth = _depth(pending_reps)
+    res_depth = _depth(research_reps)
+
+    def _dist(dep: dict) -> dict:
+        out = {"0": 0, "1": 0, "2": 0, "3+": 0}
+        for s in subs:
+            n = dep.get(s, 0)
+            out["0" if n == 0 else "1" if n == 1 else "2" if n == 2 else "3+"] += 1
+        return out
+
+    def _block(dep: dict, rows: list) -> dict:
+        covered = [s for s in subs if dep.get(s, 0) > 0]
+        meeting = [s for s in subs if dep.get(s, 0) >= target]
+        majors_hit = {sub_to_major.get(s) for s in covered if sub_to_major.get(s)}
+        return {
+            "count": len(rows),
+            "depth": dep,
+            "target_per_subcategory": target,
+            "subcategories_covered": len(covered),
+            "subcategories_meeting_target": len(meeting),
+            "subcategory_meet_rate": round(len(meeting) / expected_slots, 4) if expected_slots else 0.0,
+            "major_coverage": round(len(majors_hit) / len(majors), 4) if majors else 0.0,
+            "covered_majors": sorted(majors_hit),
+            "uncovered_majors": [m for m in majors if m not in majors_hit],
+            "depth_distribution": _dist(dep),
+            "shortfall": {s: target - dep.get(s, 0) for s in subs if dep.get(s, 0) < target},
+            "total_shortfall": sum(max(0, target - dep.get(s, 0)) for s in subs),
+        }
+
+    exemption_rows = []
+    exempt_subs = set()
+    for e in (exemptions or []):
+        if not (e.get("reason") and e.get("confirmed_by") and e.get("confirmed_at")):
+            continue
+        sid = e.get("subcategory_id")
+        if sid in set(subs):
+            exempt_subs.add(sid)
+            exemption_rows.append(e)
+
+    unmet = [s for s in subs if sel_depth.get(s, 0) < target and s not in exempt_subs]
+    denominator = max(1, len([s for s in subs if s not in exempt_subs]))
+    goal_met = len(unmet) == 0
+    return {
+        "target_per_subcategory": target,
+        "confirmed_slot_count": expected_slots,
+        "category_version": scope.get("category_version") or cfg.get("category_version"),
+        "selection_policy_version": cfg.get("selection_policy_version"),
+        "raw": {"count": len({r.get("product_key") for r in kept}),
+                "depth": raw_depth,
+                "subcategories_covered": len([s for s in subs if raw_depth.get(s, 0) > 0]),
+                "depth_distribution": _dist(raw_depth),
+                "note": "搜到 ≠ 合格；同一商品多链接只算 1 件身份"},
+        "selected": _block(sel_depth, selected_reps),
+        "purchase_ready": _block(pur_depth, purchase_reps),
+        # 差「可售复核」一步，**不计入** selected
+        "qualified_pending_availability": {
+            "count": len(pending_reps), "depth": pend_depth,
+            "depth_distribution": _dist(pend_depth),
+            "note": "除可售证据外全部达标，需重新核验在售后才计入 selected"},
+        # 视觉 8–11 分：研究候选，不计正式覆盖
+        "research_candidates": {
+            "count": len(research_reps), "depth": res_depth,
+            "depth_distribution": _dist(res_depth),
+            "note": f"视觉 {cfg.get('research_min_visual', 8)}–"
+                    f"{int(config_v2.selection_min_visual(cfg)) - 1} 分，仅研究用"},
+        "selection_status_counts": {s: len([r for r in kept if _tier_of(r, status=s)])
+                                    for s in SELECTION_STATUSES},
+        "sourcing_status_counts": {s: len([r for r in kept
+                                           if (r.get("sourcing_status") or "").upper() == s])
+                                   for s in SOURCING_STATUSES},
+        "goal": {
+            "selection_goal_met": goal_met,
+            "unmet_slots": unmet,
+            "shortfall_total": sum(max(0, target - sel_depth.get(s, 0)) for s in unmet),
+            "exempt_slots": sorted(exempt_subs),
+            "exemption_note": ("按本批豁免完成（原始分母与原始达标率仍保留）"
+                               if exempt_subs and goal_met else ""),
+            "rate_over_non_exempt": round(
+                len([s for s in subs if s not in exempt_subs
+                     and sel_depth.get(s, 0) >= target]) / denominator, 4),
+            "rate_over_all_slots": round(
+                len([s for s in subs if sel_depth.get(s, 0) >= target]) / max(1, expected_slots), 4),
+        },
+        "major_summary": _major_summary(majors, sel_depth, pur_depth, pend_depth, target),
+        "category_overlap_advice": scope.get("overlap_advice") or [],
+    }
+
+
+def _major_summary(majors: dict, sel: dict, pur: dict, pend: dict, target: int) -> dict:
+    out = {}
+    for mid, subs in majors.items():
+        req = target * len(subs)
+        s_total = sum(sel.get(s, 0) for s in subs)
+        out[mid] = {
+            "slots": len(subs),
+            "required": req,
+            "selected": s_total,
+            "purchase_ready": sum(pur.get(s, 0) for s in subs),
+            "pending_availability": sum(pend.get(s, 0) for s in subs),
+            "slots_meeting": len([s for s in subs if sel.get(s, 0) >= target]),
+            "slot_meet_rate": round(len([s for s in subs if sel.get(s, 0) >= target])
+                                    / max(1, len(subs)), 4),
+            "has_any": s_total > 0,
+            "complete": s_total >= req,
+        }
+    return out

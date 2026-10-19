@@ -573,10 +573,10 @@ def analyze(batch_id: str, *, store: Store | None = None, reg: Registry | None =
             batches_root: str | None = None, exemptions_path: str | None = None,
             source_health: dict | None = None) -> dict:
     """把采集结果转成评估与三份报告（不触发人工审核）。"""
-    from . import pricing, reports, scoring
+    from . import pricing, reports, scoring, selection as sel21, taxonomy
     from .categories import load_registry
-    from .coverage import (compute_coverage, gap_reasons, selection_status,
-                           sourcing_status, three_tier_coverage)
+    from .coverage import (compute_coverage, compute_v21_coverage, gap_reasons,
+                           selection_status, sourcing_status, three_tier_coverage)
     from .enrich import load_maps_from_evidence, size_spec_of
     from .schemas import (CLASS_CONFIRMED, CLASS_ALIAS, Assessment)
     from .normalize import now_iso
@@ -649,6 +649,27 @@ def analyze(batch_id: str, *, store: Store | None = None, reg: Registry | None =
 
     records = []
     assessments = []
+    # V2.1：选款判定要看**原始证据时点**（超期=STALE），不能用 link_map
+    # 过滤后的结果——那样过期证据会变成「没有证据」，两者结论不同。
+    from .identity import (DEDUP_CLUSTER_MERGED, DEDUP_SUSPECTED, DEDUP_UNIQUE,
+                           style_cluster_key)
+    evidence_by_key: dict = {}
+    for e in store.list_evidence(batch_id):
+        evidence_by_key.setdefault(e.get("product_key"), []).append(e)
+    cluster_subs: dict = {}
+    cluster_n: dict = {}
+    for g in groups:
+        img = None
+        for o in g.get("observations", []):
+            if (o.get("image_urls") or []):
+                img = o["image_urls"][0]
+                break
+        cid = style_cluster_key(g.get("title"), img)
+        if not cid:
+            continue
+        cluster_n[cid] = cluster_n.get(cid, 0) + 1
+        cluster_subs.setdefault(cid, set()).add(g.get("primary_subcategory_id"))
+    analyze_now = now_iso()
     # 可评估率直接从本批 groups 统计（compute_coverage 收到的是空组列表，
     # 它内部的 with_image/with_price 恒 0，会误报「全部无图无价」）
     with_image = with_price = 0
@@ -747,6 +768,34 @@ def analyze(batch_id: str, *, store: Store | None = None, reg: Registry | None =
         if aud_title["female_only"]:
             hard.append("客群不符：标题明确女款（定位 20-30 岁男性）")
 
+        # ---- V2.1 选款判定（T02）：只消费已有证据，不发请求 ----
+        # 视觉仍是强信号，但可售证据、去重、超期状态都单独判定，不再让
+        # 「有货/没货」决定「这款好不好」。
+        cid = style_cluster_key(title, image)
+        dedup = DEDUP_UNIQUE
+        if cid and len(cluster_subs.get(cid) or ()) > 1:
+            dedup = DEDUP_SUSPECTED
+        elif cid and cluster_n.get(cid, 1) > 1:
+            dedup = DEDUP_CLUSTER_MERGED
+        sel = sel21.evaluate_selection(
+            {
+                "product_key": key, "platform": plat, "title": title,
+                "subcategory_id": sub,
+                "classification_status": g.get("classification_status") or "",
+                "image_url": image,
+                "visual": visual,
+                "observed_at": next((o.get("observed_at") for o in g.get("observations", [])
+                                     if o.get("observed_at")), ""),
+                "style_cluster_id": cid, "dedup_status": dedup,
+                "price_low": p_low,
+                "audience_female_only": bool(aud_title["female_only"]),
+                "audience_needs_review": bool(aud_title["needs_review"]),
+                "audience_unknown": not audience_classified,
+                "is_apparel": taxonomy.is_apparel(title),
+                "link_state": link_state,
+            },
+            evidence_by_key.get(key, []), cfg, now=analyze_now, reg=reg)
+
         ar = scoring.assess(title=title, visual=visual, positive_rate=q.get("positive_rate"),
                             negative_signals=q.get("negative_signals"),
                             competition_count=q.get("competition_count"),
@@ -760,15 +809,10 @@ def analyze(batch_id: str, *, store: Store | None = None, reg: Registry | None =
 
         # 选款状态与货源状态分离（2026-10-19，恢复方案 §8 任务 4）：
         # SELECTED 只表示「款式可入选」，不等于可下单；采购就绪另由 sourcing_status 表达。
-        visual_score = ((visual or {}).get("visual_score")
-                        if visual and visual.get("status") == "ok" else None)
-        sel_status, sel_reason = selection_status(
-            decision=ar.decision, hard_rejects=ar.hard_rejects,
-            missing_gates=ar.missing_gates, visual_score=visual_score,
-            min_visual=(cfg.get("select_min_visual")
-                        if cfg.get("select_min_visual") is not None
-                        else cfg.get("buy_min_visual")),
-            link_gate_target=(cfg.get("link_gate_target") or "taobao"))
+        visual_score = sel.get("visual_score")
+        sel_status, sel_reason = sel["selection_status"], sel["selection_reason"]
+        rec_observed_at = next((o.get("observed_at") for o in g.get("observations", [])
+                                if o.get("observed_at")), "")
         manual_source_confirmed = str(sourcing_state or "").upper() == "VALID"
         src_status, src_reason = sourcing_status(
             offer=product_offer,
@@ -820,6 +864,20 @@ def analyze(batch_id: str, *, store: Store | None = None, reg: Registry | None =
             # ---- 选款 / 货源 双状态（互不冒充）----
             "selection_status": sel_status,
             "selection_reason": sel_reason,
+            "selection_reasons": sel["selection_reasons"],
+            "selection_rule_results": sel["rule_results"],
+            "selection_rule_version": sel["rule_version"],
+            "selection_min_visual": sel["selection_min_visual"],
+            "availability_status": sel["availability_status"],
+            "availability_reason": sel["availability_reason"],
+            "availability_observed_at": sel["availability_observed_at"],
+            "observation_fresh": sel["observation_fresh"],
+            "qualified_pending_availability": sel["qualified_pending_availability"],
+            "is_research_candidate": sel["is_research_candidate"],
+            "style_cluster_id": cid,
+            "dedup_status": dedup,
+            "primary_subcategory_id": sub,
+            "observed_at": rec_observed_at,
             "sourcing_status": src_status,
             "sourcing_reason": src_reason,
             # 同款性证据性质：AI 推断 ≠ 规格核实（恢复方案 §5.5）
@@ -870,7 +928,19 @@ def analyze(batch_id: str, *, store: Store | None = None, reg: Registry | None =
     cvg["selection_status_counts"] = tier["selection_status_counts"]
     cvg["sourcing_status_counts"] = tier["sourcing_status_counts"]
 
+    # V2.1 三层覆盖（T03）：按**筛选后的合格款**、按款式簇去重重算。
+    # 这是报告与门禁的权威口径；`three_tier` 保留作旧接口兼容。
     exemptions = reports.load_exemptions(exemptions_path) if exemptions_path else []
+    scope = {
+        "subcategories": reg.enabled_subcategory_ids(),
+        "majors": {m: [s.subcategory_id for s in subs] for m, subs in reg.majors.items()},
+        "category_version": cfg.get("category_version"),
+        "overlap_advice": list(getattr(reg, "alias_candidates", []) or []),
+    }
+    v21 = compute_v21_coverage(records, scope, cfg, exemptions=exemptions)
+    cvg["v21"] = v21
+    cvg["selection_v21"] = v21["selected"]
+
     # 链接证据门禁审计：向下游披露本次评估的降级情况（INC-20261018）
     res = reports.build(batch_id, records=records, coverage=cvg, tasks=tasks, cfg=cfg,
                         exemptions=exemptions, source_health=source_health,

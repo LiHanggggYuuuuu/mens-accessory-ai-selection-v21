@@ -29,7 +29,8 @@ COLUMN_ALIASES = {
     "image_url": ["image_url", "image", "img", "图片", "主图", "图片链接"],
     "category": ["category", "品类", "类目", "分类", "小类"],
     "source_id": ["source_id", "来源", "数据来源"],
-    "observed_at": ["observed_at", "captured_at", "采集时间", "抓取时间", "数据时点"],
+    "observed_at": ["observed_at", "captured_at", "采集时间", "抓取时间", "数据时点",
+                    "观测时间", "数据时间", "observed"],
     "shop_name": ["shop_name", "店铺", "店铺名", "商家"],
 }
 
@@ -49,6 +50,8 @@ class ImportResult:
     quarantine: list = field(default_factory=list)
     errors: list = field(default_factory=list)
     data_timepoints: list = field(default_factory=list)
+    # 缺观测时点的行数：这些记录不能算「新鲜」，也不阻止导入（AC23）
+    missing_observed_at: int = 0
 
     @property
     def imported(self) -> int:
@@ -65,6 +68,9 @@ class ImportResult:
             "quarantined": self.quarantined,
             "quarantine": self.quarantine, "errors": self.errors,
             "data_timepoints": self.data_timepoints,
+            "missing_observed_at": self.missing_observed_at,
+            "note": ("部分成功：合法行已导入，坏行在 quarantine 中逐行说明；"
+                     "缺观测时点的记录 observed_at=null，不计为新鲜观测"),
         }
 
 
@@ -169,8 +175,12 @@ def import_file(path: str, *, source_id: str, batch_id: str, reg: Registry,
             continue
         cat_text = _lookup(row, "category") or ""
         resolution = resolve_category(str(cat_text), reg)
+        # PRD V2.1 §12 / AC23：文件里的「导入时间」不是「观测时间」。
+        # 没有 observed_at 就留 None（后续按 STALE/未知处理），另记 imported_at，
+        # 绝不用「现在」冒充新鲜观测。
         obs_at = _lookup(row, "observed_at")
-        observed = str(obs_at) if obs_at else now_iso()
+        observed = str(obs_at) if obs_at else None
+        imported_at = now_iso()
         img = _lookup(row, "image_url")
         images = []
         if img:
@@ -191,6 +201,8 @@ def import_file(path: str, *, source_id: str, batch_id: str, reg: Registry,
             batch_id=batch_id,
             raw_ref=raw_ref,
             extras={"identity_method": method,
+                    "imported_at": imported_at,
+                    "observed_at_missing": not observed,
                     "shop_name": str(_lookup(row, "shop_name") or ""),
                     "price_parsed": price.to_dict() if hasattr(price, "to_dict") else None,
                     "sales_parsed_status": sales.status if sales else None},
@@ -200,5 +212,8 @@ def import_file(path: str, *, source_id: str, batch_id: str, reg: Registry,
                                        "high": str(price.high) if price.high is not None else None,
                                        "currency": price.currency} if price else None)
         res.observations.append(obs)
-        res.data_timepoints.append(observed)
+        if not observed:
+            res.missing_observed_at += 1
+        if observed:
+            res.data_timepoints.append(observed)
     return res

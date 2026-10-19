@@ -157,3 +157,47 @@ def version_changed(cache: dict, image_url: str, old_model: str, old_prompt: str
     if old and not new:
         return True
     return False
+
+
+# ============================================================================
+# V2.1 视觉容量检查（PRD V2.1 §7.1，T06 / AC11）
+# ============================================================================
+
+def estimate_capacity(scope: dict, candidates: list, ledger: dict | None = None,
+                      cfg: dict | None = None) -> dict:
+    """先算容量再花钱：156 个目标 vs 60 次上限，缺口必须提前暴露。
+
+    - `reusable`：已有有效视觉证据（缓存命中/人工复核）且版本一致，不占新额度；
+    - `need_new`：还缺视觉判断的候选；
+    - `shortfall`：额度不够覆盖的部分 —— 只报缺口，不降门槛、不偷偷加调用。
+    - `fair_quota_per_sub`：按小类轮询时每类先拿几次，避免前面的类吃光额度。
+    """
+    from . import config_v2
+    cfg = cfg or config_v2.v2_config()
+    limit = int(cfg.get("visual_call_limit", 60))
+    used = int((ledger or {}).get("visual_used", 0) or 0)
+    remaining = max(0, limit - used)
+    subs = list(scope.get("subcategories") or [])
+    target = int(cfg.get("target_per_subcategory", 3))
+    target_evals = len(subs) * target if subs else target
+
+    reusable = sum(1 for c in candidates if c.get("visual_known"))
+    need_new = max(0, len(candidates) - reusable) if candidates else max(0, target_evals - reusable)
+    shortfall = max(0, need_new - remaining)
+    per_sub = (remaining // max(1, len(subs))) if subs else 0
+    return {
+        "target_visual_evals": target_evals,
+        "candidates": len(candidates),
+        "reusable": reusable,
+        "reuse_ratio": round(reusable / max(1, len(candidates)), 4) if candidates else 0.0,
+        "need_new": need_new,
+        "limit": limit,
+        "used": used,
+        "remaining": remaining,
+        "shortfall": shortfall,
+        "fair_quota_per_sub": per_sub,
+        "verdict": ("CAPACITY_OK" if shortfall == 0 else "CAPACITY_SHORT"),
+        "note": ("容量不足：先按小类轮询分配，超出部分留待追加预算或人工复核，"
+                 "不降低视觉门槛、不增加未授权的模型调用" if shortfall else "容量足够"),
+        "manual_review_needed": max(0, need_new - remaining) if shortfall else 0,
+    }

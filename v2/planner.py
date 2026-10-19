@@ -308,3 +308,114 @@ def _interleave_by_sub(tasks: list) -> list:
             break
         idx += 1
     return out
+
+
+# ============================================================================
+# V2.1 缺口驱动调度（PRD V2.1 §6.2，T06 / AC11 / AC26）
+# ============================================================================
+
+GAP_REASON_ZERO = "ZERO_SELECTED"
+GAP_REASON_ONE = "ONE_SELECTED"
+GAP_REASON_TWO = "TWO_SELECTED"
+GAP_REASON_EXPAND = "EXPAND_AFTER_TARGET"
+GAP_BLOCKED_AUTH = "BLOCKED_AUTH"
+GAP_BLOCKED_BUDGET = "BLOCKED_BUDGET"
+
+
+def build_gap_tasks(coverage: dict, source_health: dict | None, cfg: dict,
+                    history: list | None = None, *, sources: list | None = None) -> list:
+    """按缺口生成下一轮任务（0 件 → 1 件 → 2 件 → 扩款）。
+
+    - 只用**已通过体检且可用**的来源；不可用的源直接不排（不是「没货」）。
+    - 同缺口按「最久未处理优先」，再按固定小类 ID 排序，保证可复现。
+    - 补词变体有上限，已试过的词不重复；不足时写 `variants_incomplete`，
+      不伪造「已试三个词」。
+    - 达到目标后的扩款排最后：有缺口任务可做时只出缺口任务。
+    """
+    target = int(cfg.get("target_per_subcategory", 3))
+    max_alias = int(cfg.get("max_alias_queries_per_gap", 3))
+    depth = (coverage.get("selected") or {}).get("depth") or {}
+    health = source_health or {}
+
+    def usable(source_id: str) -> bool:
+        h = health.get(source_id) or {}
+        st = str(h.get("status") or h.get("auth_status") or "").upper()
+        if h.get("live_verified") is False and h.get("implementation_status") == "AUTH_REQUIRED":
+            return False
+        return st not in ("AUTH_REQUIRED", "ACCESS_BLOCKED", "DISABLED", "UNSUPPORTED")
+
+    healthy = [s for s in (sources or []) if usable(getattr(s, "source_id", s))]
+
+    hist = {}
+    for h in (history or []):
+        sid = h.get("subcategory_id")
+        if not sid:
+            continue
+        cur = hist.get(sid)
+        if cur is None or str(h.get("last_handled_at") or "") > str(cur.get("last_handled_at") or ""):
+            hist[sid] = h
+
+    variants_of = _gap_variants(cfg)
+    rows = []
+    for sid, n in depth.items():
+        short = max(0, target - n)
+        if short <= 0:
+            rows.append((3, sid, 0, GAP_REASON_EXPAND))
+        elif n == 0:
+            rows.append((0, sid, short, GAP_REASON_ZERO))
+        elif n == 1:
+            rows.append((1, sid, short, GAP_REASON_ONE))
+        else:
+            rows.append((2, sid, short, GAP_REASON_TWO))
+
+    # 有缺口时不做扩款（避免热门类抢预算）
+    has_gap = any(r[0] < 3 for r in rows)
+    rows = [r for r in rows if not (has_gap and r[0] == 3)]
+    rows.sort(key=lambda r: (r[0], str((hist.get(r[1]) or {}).get("last_handled_at") or "0000"),
+                             r[1]))
+
+    tasks = []
+    for prio, sid, short, reason in rows:
+        h = hist.get(sid) or {}
+        tried = {str(q).strip() for q in (h.get("tried_queries") or [])}
+        cand = [v for v in variants_of(sid, cfg) if v.strip() and v.strip() not in tried]
+        if not cand:
+            cand = [sid]
+            incomplete = True
+        else:
+            incomplete = len(cand) < max_alias
+        for i, q in enumerate(cand[:max_alias]):
+            tasks.append({
+                "subcategory_id": sid,
+                "query": q,
+                "round": ROUND_GAP,
+                "priority": prio,
+                "shortfall": short,
+                "reason": reason,
+                "variant_index": i,
+                "variant_total_available": len(cand),
+                "variants_incomplete": bool(incomplete and i == 0),
+                "needs": short,
+                "source_candidates": [getattr(s, "source_id", str(s)) for s in healthy],
+                "note": ("该小类 0 件合格款，优先补搜" if prio == 0 else
+                         "不足目标，继续补词/补页" if prio < 3 else
+                         "已达目标，预算有余时才扩款"),
+            })
+    if not healthy:
+        for t in tasks:
+            t["blocked_reason"] = GAP_BLOCKED_AUTH
+            t["source_candidates"] = []
+    return tasks
+
+
+def _gap_variants(cfg: dict):
+    """补词变体：已确认别名 + 配置的检索变体；不凭空造词。"""
+    alias_map = dict(cfg.get("query_variants") or {})
+
+    def _f(sid: str, _cfg: dict) -> list:
+        out = [sid]
+        for v in (alias_map.get(sid) or []):
+            if v not in out:
+                out.append(v)
+        return out
+    return _f

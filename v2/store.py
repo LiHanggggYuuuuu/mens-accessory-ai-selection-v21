@@ -172,6 +172,22 @@ CREATE TABLE IF NOT EXISTS v2_incident_marks (
     marked_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_v2_marks_batch ON v2_incident_marks (batch_id);
+CREATE TABLE IF NOT EXISTS v2_request_ledger_v21 (
+    request_id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL,
+    task_id TEXT,
+    source_id TEXT,
+    bucket TEXT,
+    attempt INTEGER DEFAULT 1,
+    units INTEGER DEFAULT 1,
+    issued_at TEXT,
+    returned_at TEXT,
+    upstream_status TEXT,
+    cached INTEGER DEFAULT 0,
+    note TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_v21_ledger_batch
+    ON v2_request_ledger_v21 (batch_id, bucket);
 """
 
 
@@ -859,6 +875,19 @@ class Store:
             conn.close()
 
     # --- 请求预算账本 ---
+    # ---------------- V2.1 预算账本（按桶） ----------------
+    def reserve_request(self, batch_id: str, task_id: str, source_id: str, *,
+                       bucket: str = "BASE_GAP", attempt: int = 1,
+                       cfg: dict | None = None) -> dict:
+        """原子预留一次请求额度（PRD V2.1 §7.1 / AC10）。"""
+        from .budget import BudgetLedger
+        return BudgetLedger(self.db_path, batch_id, cfg).reserve(
+            task_id=task_id, source_id=source_id, bucket=bucket, attempt=attempt)
+
+    def budget_state_v21(self, batch_id: str, cfg: dict | None = None) -> dict:
+        from .budget import BudgetLedger
+        return BudgetLedger(self.db_path, batch_id, cfg).state()
+
     def log_request(self, batch_id: str, source_id: str, scope: str) -> None:
         conn = db_connect(self.db_path)
         try:

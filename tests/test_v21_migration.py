@@ -48,6 +48,8 @@ def _make_fixture(path: str) -> None:
             conn.execute("INSERT INTO v2_assessments (batch_id, product_key, assessment_version, "
                          "payload, created_at) VALUES ('B1','taobao:1001',1,?, '2026-10-01T00:00:00')",
                          ('{"decision":"BUY","selection_status":"SELECTED"}',))
+            # 模拟「V2.1 之前」的库：基线 schema 已含账本表，这里删掉以还原旧状态
+            conn.execute("DROP TABLE IF EXISTS v2_request_ledger_v21")
     finally:
         conn.close()
 

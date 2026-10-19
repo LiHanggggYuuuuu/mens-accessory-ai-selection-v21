@@ -54,7 +54,9 @@ def check_formal_gate(coverage: dict, exemptions: list, batch_id: str) -> tuple[
     豁免必须绑定 batch_id、具体大类、用户确认记录、理由和时间；上轮豁免不得自动继承。
     """
     reasons = []
-    sel = coverage.get("selection")
+    # V2.1：`selection_v21` 按款式簇去重、含可售证据门槛，是权威口径；
+    # 没有它时回退旧的 selection（记录级），并在原因里标注口径。
+    sel = coverage.get("selection_v21") or coverage.get("selection")
     if not isinstance(sel, dict):
         return False, ["缺少选款覆盖（selection）数据，无法确认是否覆盖全部大类"]
     uncovered = list(sel.get("uncovered_majors") or [])
