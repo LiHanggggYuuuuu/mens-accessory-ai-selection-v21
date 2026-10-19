@@ -3,7 +3,15 @@
 
 # 数据与备份（selection.db 134MB，且含真实店铺数据）
 /data/
-/db/
+# 注意：db/ 是**源码包**（main.py 导入 db.dao），不能整目录忽略；
+# 只忽略数据库文件本身（2026-10-19 修复：整目录忽略导致全新 worktree 缺 db.dao，
+# 90+ 测试与 main.py 无法导入）
+/db/*.db
+/db/*.db-journal
+/db/*.db-wal
+/db/*.db-shm
+/db/*.sqlite
+/db/*.sqlite3
 /.v2_work/
 /.run_tmp/
 /data/backups/
