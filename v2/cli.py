@@ -482,9 +482,15 @@ def cmd_report_v21(args) -> int:
             exemptions_path=getattr(args, "exemptions", None))
     except Exception as exc:  # noqa: BLE001
         _log(f"V2.1 报告失败: {type(exc).__name__}: {exc}")
+        if as_json:
+            # AC25：JSON 模式下 stdout 必须是合法 JSON，日志只走 stderr，
+            # 且不得回显任何凭证/密钥内容
+            _emit({"ok": False, "batch_id": batch_id,
+                   "error": f"{type(exc).__name__}: {exc}"}, True)
         return EXIT_ERROR
     cov = res["coverage"]
     out = {
+        "ok": True,
         "batch_id": batch_id, "data_batch_id": res["data_batch_id"],
         "records": res["records"],
         "tiers": {k: (cov.get(k) or {}).get("count") for k in

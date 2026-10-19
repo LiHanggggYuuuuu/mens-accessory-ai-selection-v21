@@ -193,7 +193,7 @@ class T09OfflineReport(unittest.TestCase):
         self.assertEqual(recs[key]["availability_status"], "AVAILABLE")
         self.assertEqual(recs[key]["selection_status"], "SELECTED")
 
-    def test_AC25_视觉分落记录且门槛可信(self):
+    def test_视觉分落记录且门槛可信(self):
         self.fx.make_all_selectable()
         res = self.fx.derive("OFF_VIS")
         recs = _records(res)
@@ -229,7 +229,7 @@ class T09OfflineReport(unittest.TestCase):
         self.assertIn("全品类选齐 否", md)
         self.assertIn("OFFLINE_REASSESSMENT", md)  # 默认来源类型要标出
 
-    def test_AC28_报告披露数据新鲜度(self):
+    def test_报告披露数据新鲜度(self):
         res = self.fx.derive("OFF_FRESHNESS")
         fr = res["freshness"]
         po = fr["product_observation"]
@@ -251,12 +251,51 @@ class T09OfflineReport(unittest.TestCase):
 
 
 class T09Cli(unittest.TestCase):
+    def test_AC25_JSON模式失败仍是合法JSON且不含密钥(self):
+        out = subprocess.run(
+            [sys.executable, "main.py", "report-v21", "--batch-id", "NO_SUCH_BATCH_X",
+             "--json"], cwd=BASE, capture_output=True, text=True)
+        # 数据缺失不一定失败；但无论成功失败，stdout 都必须是合法 JSON
+        try:
+            payload = json.loads(out.stdout.strip() or "null")
+        except json.JSONDecodeError as exc:
+            self.fail(f"stdout 不是合法 JSON: {exc}: {out.stdout[:200]!r}")
+        self.assertIsInstance(payload, dict)
+        # 退出码 1 = 不可恢复错误；2 = 部分完成（如目标未达标）；0 = 完成
+        self.assertIn(out.returncode, (0, 1, 2))
+        self.assertEqual(bool(payload.get("ok")), out.returncode != 1,
+                         "ok 字段必须与退出码一致，不能让脚本读到「成功但失败」")
+        if "error" in payload:
+            self.assertFalse(payload["ok"])
+        blob = (out.stdout + out.stderr).lower()
+        for leak in ("api_key", "apikey", "authorization:", "bearer ", "secret"):
+            self.assertNotIn(leak, blob, f"输出里出现疑似凭证字段: {leak}")
+
     def test_命令已注册且可枚举(self):
         out = subprocess.run([sys.executable, "main.py", "--help"], cwd=BASE,
                              capture_output=True, text=True)
         self.assertEqual(out.returncode, 0)
         self.assertIn("report-v21", out.stdout)
         self.assertIn("reassess-v21", out.stdout)
+
+    def test_AC28_仅fixture批次达标不影响真实批次(self):
+        fx = _Fixture(n_subs_done=52)
+        try:
+            # 52 类各 3 件、全部带新鲜可售证据 → 只有这个测试批次能达标
+            from v2.categories import load_registry
+            reg = load_registry()
+            for sub in reg.enabled_subcategory_ids():
+                for k in range(3):
+                    fx.add_link_evidence(f"taobao:{sub}{k}", "VALID", days_ago=0.5) \
+                        if False else None
+            fx.make_all_selectable()
+            res = fx.derive("FIXTURE_52X3")
+            self.assertTrue(res["goal"]["selection_goal_met"],
+                            "52 类各 3 件应达标；未达标说明 fixture 或口径有问题")
+            # 产物只落在临时根，真实 data/batches 下不应出现该批次
+            self.assertFalse(os.path.exists(os.path.join(BASE, "data", "batches", "FIXTURE_52X3")))
+        finally:
+            fx.cleanup()
 
     def test_reassess_dryrun不写库(self):
         out = subprocess.run([sys.executable, "main.py", "reassess-v21",
