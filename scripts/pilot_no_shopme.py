@@ -27,8 +27,8 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE_DIR)
 sys.path.insert(0, os.path.join(BASE_DIR, "skills", "product-scorecard", "scripts"))
 
-from v2 import (browser_check, config_v2, identity, link_probe, selection, taxonomy,
-                visual, yiwugo)  # noqa: E402
+from v2 import (browser_check, config_v2, identity, link_probe, pricing, selection,
+                taxonomy, visual, yiwugo)  # noqa: E402
 from v2.categories import load_registry  # noqa: E402
 from v2.store import Store  # noqa: E402
 
@@ -46,6 +46,17 @@ CACHE_DIR = os.path.join(PILOT_ROOT, "cache")
 
 BATCH_ID = "PILOT_NO_SHOPME_20261019"
 TARGET = 3
+# 报告用的**参考**价位带：店主口述目标成交价 ¥50–300。
+# 注意这不是配置闸门——`price_band` 保持 None（明确不设限），
+# 本常量只用于「批发价能不能做成这个价位」的信息性测算，绝不参与合格判定。
+REFERENCE_PRICE_BAND = (50, 300)
+SAMPLE_CN = {
+    selection.SAMPLE_NOT_REQUESTED: "未索样",
+    selection.SAMPLE_REQUESTED: "已索样",
+    selection.SAMPLE_RECEIVED: "已到样",
+    selection.SAMPLE_VERIFIED: "已验样",
+    selection.SAMPLE_REJECTED: "样不合格",
+}
 # 运行标记：run1 因视觉额度浪费 + 瞬时失败被判定不可用（产物已备份），run2 起带重试
 RUN_TAG = os.environ.get("PILOT_RUN_TAG") or OUT_TAG or "run2"
 
@@ -513,6 +524,71 @@ def render_report(result: dict, meta: dict) -> str:
             f"{f['availability_available']} | {f['unique_styles']} | **{f['selected']}** | "
             f"{gap} | {r['blocker'] or '—'} |")
     lines.append("")
+    # ---- 价格可行性：批发价 → 零售价 → 贡献率（信息性，不参与判定） ----
+    ref_band = meta.get("price_band") or REFERENCE_PRICE_BAND
+    sel_rows = [p for r in result["categories"] for p in r["selected"]]
+    if sel_rows:
+        econ = pricing.summarize_retail(sel_rows, band=ref_band,
+                                        markups=(pricing.MARKUP_CONSERVATIVE,
+                                                 pricing.MARKUP_AGGRESSIVE))
+        lines.append("## 2.3 批发价 × 加价倍率 → 能不能做成目标零售价（信息性，不参与判定）")
+        lines.append("")
+        lines.append(f"- 店主 `price_band` 为 `None`（**明确不设限**）；本节按口述目标成交价 "
+                     f"¥{ref_band[0]}–{ref_band[1]} 作**参考**测算，"
+                     "**不改任何合格状态**")
+        lines.append("- 加价倍率是**假设值**（3 倍 / 5 倍），成本口径沿用 "
+                     "5% 平台费 + ¥3 运费；未计退货损耗与推广费，估算偏乐观")
+        lines.append("")
+        lines.append("| 商品 | 批发价 | 3 倍零售 | 3 倍贡献率 | 5 倍零售 | 5 倍贡献率 | 进带所需倍率 |")
+        lines.append("|---|---|---|---|---|---|---|")
+        for it in econ["items"]:
+            e3, e5 = it["by_markup"][pricing.MARKUP_CONSERVATIVE], \
+                it["by_markup"][pricing.MARKUP_AGGRESSIVE]
+            price = (f"¥{it['price_low']}" if it.get("price_high") in (None, it.get("price_low"))
+                     else f"¥{it['price_low']}–{it['price_high']}")
+            r3 = (f"¥{e3['retail_low']:.2f}" if e3.get("retail_high") in (None, e3.get("retail_low"))
+                  else f"¥{e3['retail_low']:.2f}–{e3['retail_high']:.2f}")
+            r5 = (f"¥{e5['retail_low']:.2f}" if e5.get("retail_high") in (None, e5.get("retail_low"))
+                  else f"¥{e5['retail_low']:.2f}–{e5['retail_high']:.2f}")
+
+            def _rate(e):
+                if e.get("conservative_rate") is None:
+                    return "—"
+                mark = " ✅" if e.get("verdict") == pricing.VERDICT_PASS else (
+                    " ⚠️" if e.get("verdict") == pricing.VERDICT_CAUTION else " ❌")
+                return f"{e['conservative_rate'] * 100:.1f}%{mark}"
+
+            lines.append(f"| {str(it.get('title'))[:26]} | {price} | {r3} | {_rate(e3)} | "
+                         f"{r5} | {_rate(e5)} | {it['required_markup'] or '—'} 倍 |")
+        lines.append("")
+        c3 = econ["counts"][pricing.MARKUP_CONSERVATIVE]
+        c5 = econ["counts"][pricing.MARKUP_AGGRESSIVE]
+        over = [it for it in econ["items"]
+                if it["required_markup"] and it["required_markup"] >= 10]
+        lines.append(f"- 3 倍加价：通过 {c3[pricing.VERDICT_PASS]} 款、谨慎 "
+                     f"{c3[pricing.VERDICT_CAUTION]} 款、**贡献率 <10% 硬拒 "
+                     f"{c3[pricing.VERDICT_HARD_REJECT]} 款**")
+        lines.append(f"- 5 倍加价：通过 {c5[pricing.VERDICT_PASS]} 款、谨慎 "
+                     f"{c5[pricing.VERDICT_CAUTION]} 款、硬拒 "
+                     f"{c5[pricing.VERDICT_HARD_REJECT]} 款")
+        if over:
+            lines.append(f"- **{len(over)} 款需要 ≥10 倍加价才能进目标价位带**"
+                         f"（最高 {max(i['required_markup'] for i in over)} 倍）"
+                         "—— 这不是定价策略问题，是货源档次与目标客单价结构性错配，"
+                         "靠调倍率解决不了")
+        pos5 = {}
+        for it in econ["items"]:
+            pos = it["by_markup"][pricing.MARKUP_AGGRESSIVE].get("band_position")
+            pos5[pos] = pos5.get(pos, 0) + 1
+        if any(pos5.values()):
+            lines.append(f"- 5 倍加价后的价位落点：带内 **{pos5.get(pricing.POS_WITHIN, 0)}** 款、"
+                         f"仍低于带下限 **{pos5.get(pricing.POS_BELOW, 0)}** 款、"
+                         f"跨越边界 {pos5.get(pricing.POS_STRADDLE, 0)} 款"
+                         "（低于下限＝即便 5 倍也卖不上 ¥50，不是倍率能解决）")
+        lines.append("- 反直觉但重要：**视觉分最高 ≠ 越能赚钱**。"
+                     "¥0.5–0.9 的戒指视觉 15 分，却因 ¥3 固定运费在 3 倍加价下贡献率为负；"
+                     "低客单价配固定运费，本身就是亏损结构")
+        lines.append("")
     lines.append("## 3. 合格款明细")
     lines.append("")
     for r in result["categories"]:
@@ -520,15 +596,19 @@ def render_report(result: dict, meta: dict) -> str:
             continue
         lines.append(f"### {r['subcategory']}（{r['major']}）")
         lines.append("")
-        lines.append("| 商品 | 视觉 | 报价 | 起订 | 库存 | 链接 |")
-        lines.append("|---|---|---|---|---|---|")
+        lines.append("| 商品 | 视觉 | 报价 | 起订 | 库存 | 索样 | 链接 |")
+        lines.append("|---|---|---|---|---|---|---|")
         for p in r["selected"]:
             price = (f"¥{p['price_low']}–{p['price_high']}" if p.get("price_high") not in (None, p.get("price_low"))
                      else f"¥{p['price_low']}")
             lines.append(f"| {p['title'][:38]} | {p['visual_score']:.0f} | {price} | "
                          f"{p['start_num'] or '—'} | {p['sku_stock'] or '—'} | "
+                         f"{SAMPLE_CN.get(str(p.get('sample_status') or 'NOT_REQUESTED'), '未索样')} | "
                          f"[详情]({p['product_url']}) |")
         lines.append("")
+    lines.append("> 索样状态全批为 `NOT_REQUESTED`：**合格只代表图看着行**，"
+                 "义乌购商品图多为精修图，下单前必须先验样（`P05_SAMPLE_VERIFIED`）。")
+    lines.append("")
     lk = meta.get("link_check") or {}
     lines.append("## 3.1 链接可打开性核验（真实浏览器）")
     lines.append("")
@@ -689,6 +769,8 @@ def main() -> int:
         "visual_recovered": VISUAL_STATS["recovered"],
         "browser": browser, "mapping_errors": mapping_errors,
         "link_check": link_check,
+        # 价格带取配置原值（店主未设限时是 None），报告据此决定是否展示价位落点
+        "price_band": cfg.get("price_band"),
         "db_path": os.path.relpath(DB_PATH, BASE_DIR).replace(os.sep, "/"),
     }
     result = {"batch_id": BATCH_ID, "target_per_sub": TARGET,

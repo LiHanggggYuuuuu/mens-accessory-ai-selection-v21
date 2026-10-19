@@ -176,7 +176,160 @@ def is_usable_for_product_margin(offer: dict, *, valid_days: int = 7) -> tuple[b
     return True, ""
 
 
+# ---------- 批发价 → 零售价（2026-10-20 补） ----------
+# 为什么单列：义乌购报价是**工厂批发价**（实测 ¥0.5–25.5），店主目标价位是**零售 ¥50–300**。
+# 两者口径不同，直接比会得出「进价低所以好」的错误结论。真正要回答两件事：
+#   ① 这份货要卖进目标带需要多少倍加价？（`required_markup`）
+#   ② 按常见倍率加价、扣平台费与运费后，还符合「≥10% 否则一票否决」吗？
+#      —— 直接复用本模块的 `compute_contribution`，不另写一套毛利公式。
+#
+# 纪律：店主 `price_band` 为 `None`（**明确不设限**），本段结果**不得**用于拒款；
+# 报告里只能作参考信息。加价倍率是假设值，不是实测。
+
+MARKUP_CONSERVATIVE = 3.0     # 常见批发→零售倍率（假设）
+MARKUP_AGGRESSIVE = 5.0       # 高倍率档（假设）
+
+POS_BELOW = "BELOW_BAND"          # 零售区间整体低于目标带下限
+POS_WITHIN = "WITHIN_BAND"        # 整体落在带内
+POS_ABOVE = "ABOVE_BAND"          # 整体高于带上限
+POS_STRADDLE = "STRADDLES_BAND"   # 跨越带的边界
+POS_UNKNOWN = "UNKNOWN"           # 缺价或未设价格带
+
+
+def _cost_band(price_low, price_high) -> tuple[float, float] | None:
+    """整理进价区间；缺值不猜，非法价（≤0）视为无有效进价。"""
+    def _f(v):
+        try:
+            return None if v is None else float(v)
+        except (TypeError, ValueError):
+            return None
+
+    lo, hi = _f(price_low), _f(price_high)
+    if lo is None and hi is None:
+        return None
+    if lo is None:
+        lo = hi
+    if hi is None or hi < lo:
+        hi = lo
+    if lo <= 0:
+        return None
+    return lo, hi
+
+
+def estimate_retail(price_low, price_high=None, *, markup: float = MARKUP_CONSERVATIVE) -> dict:
+    """按倍率把批发价换算成零售价区间。倍率非法直接抛错（配置错误不该被静默容忍）。"""
+    m = float(markup)
+    if m <= 0:
+        raise ValueError(f"markup 必须为正数，收到 {markup!r}")
+    band = _cost_band(price_low, price_high)
+    if band is None:
+        return {"retail_low": None, "retail_high": None, "markup": m,
+                "cost_low": None, "cost_high": None, "reason": "缺有效进价"}
+    lo, hi = band
+    return {"retail_low": round(lo * m, 2), "retail_high": round(hi * m, 2), "markup": m,
+            "cost_low": lo, "cost_high": hi, "reason": ""}
+
+
+def required_markup(price_low, price_high, band_low) -> float | None:
+    """把零售价推过目标带下限所需的**最小**加价倍率（按最高进价算，最乐观）。
+
+    这是判断「货源档次是否匹配」的核心指标：2–4 倍属正常定价空间；
+    10 倍以上要靠设计溢价硬拉；50 倍以上不现实（¥0.9 的戒指要 56 倍才够 ¥50）。
+    """
+    band = _cost_band(price_low, price_high)
+    if band is None or band_low is None:
+        return None
+    try:
+        target = float(band_low)
+    except (TypeError, ValueError):
+        return None
+    if target <= 0:
+        return None
+    return round(target / band[1], 1)
+
+
+def band_position(retail_low, retail_high, band) -> str:
+    """零售区间相对目标价位带的位置。band 为空（店主不设限）→ UNKNOWN。"""
+    if not band:
+        return POS_UNKNOWN
+    try:
+        lo_band, hi_band = float(band[0]), float(band[1])
+    except (TypeError, ValueError, IndexError):
+        return POS_UNKNOWN
+    if lo_band > hi_band:
+        lo_band, hi_band = hi_band, lo_band
+    try:
+        rl = float(retail_low)
+        rh = float(retail_high) if retail_high is not None else rl
+    except (TypeError, ValueError):
+        return POS_UNKNOWN
+    if rh < lo_band:
+        return POS_BELOW
+    if rl > hi_band:
+        return POS_ABOVE
+    if rl < lo_band or rh > hi_band:
+        return POS_STRADDLE
+    return POS_WITHIN
+
+
+def retail_economics(price_low, price_high=None, *, markup: float = MARKUP_CONSERVATIVE,
+                     band=None, cfg: dict | None = None) -> dict:
+    """一件货源的「零售估 / 贡献率 / 价位带落点 / 所需倍率」一次算全。
+
+    贡献率复用 `compute_contribution`（含 5% 费率、¥3 运费、保守/乐观两档），
+    仅把「售价」换成按倍率推导的零售价，**不改选款状态**。
+    """
+    est = estimate_retail(price_low, price_high, markup=markup)
+    out = {**est, "band": list(band) if band else None, "band_position": POS_UNKNOWN,
+           "required_markup": required_markup(price_low, price_high,
+                                              band[0] if band else None),
+           "contribution": None, "verdict": VERDICT_UNKNOWN,
+           # 键始终存在（缺价时为 None），调用方不必为缺字段写分支
+           "conservative_rate": None, "optimistic_rate": None}
+    if est["retail_low"] is None:
+        return out
+    out["band_position"] = band_position(est["retail_low"], est["retail_high"], band)
+    con = compute_contribution(price_low=est["retail_low"], price_high=est["retail_high"],
+                               cost_low=est["cost_low"], cost_high=est["cost_high"],
+                               currency="CNY", cost_currency="CNY", cfg=cfg,
+                               match_level=MATCH_EXACT_SKU)
+    out["contribution"] = con
+    out["verdict"] = con.verdict
+    out["conservative_rate"] = con.conservative_base_rate
+    out["optimistic_rate"] = con.optimistic_base_rate
+    return out
+
+
+def summarize_retail(rows: list, *, band=None, cfg: dict | None = None,
+                     markups: tuple = (MARKUP_CONSERVATIVE, MARKUP_AGGRESSIVE)) -> dict:
+    """对一批合格款做价格可行性汇总，供报告直接渲染。
+
+    rows 需含 `price_low` / `price_high`（可选 `product_id` / `title`）。
+    """
+    items = []
+    for r in rows:
+        per = {m: retail_economics(r.get("price_low"), r.get("price_high"),
+                                   markup=m, band=band, cfg=cfg) for m in markups}
+        items.append({"product_id": r.get("product_id"), "title": r.get("title"),
+                      "price_low": r.get("price_low"), "price_high": r.get("price_high"),
+                      "required_markup": required_markup(
+                          r.get("price_low"), r.get("price_high"), band[0] if band else None),
+                      "by_markup": per})
+    counts = {}
+    for m in markups:
+        counts[m] = {v: sum(1 for i in items if i["by_markup"][m].get("verdict") == v)
+                     for v in (VERDICT_PASS, VERDICT_CAUTION, VERDICT_HARD_REJECT,
+                               VERDICT_UNKNOWN)}
+    return {"items": items, "markups": list(markups),
+            "band": list(band) if band else None, "counts": counts,
+            "note": ("加价倍率为假设值，未计退货损耗与推广费；"
+                     "店主未设价格带，本表不参与选款判定")}
+
+
 __all__ = ["compute_contribution", "Contribution", "offer_is_expired",
            "is_usable_for_product_margin", "VERDICT_HARD_REJECT", "VERDICT_CAUTION",
            "VERDICT_PASS", "VERDICT_UNKNOWN", "MATCH_EXACT_SKU",
-           "MATCH_VERIFIED_EQUIVALENT", "MATCH_POSSIBLE", "MATCH_CATEGORY_REFERENCE"]
+           "MATCH_VERIFIED_EQUIVALENT", "MATCH_POSSIBLE", "MATCH_CATEGORY_REFERENCE",
+           "estimate_retail", "required_markup", "band_position", "retail_economics",
+           "summarize_retail", "MARKUP_CONSERVATIVE", "MARKUP_AGGRESSIVE",
+           "POS_BELOW", "POS_WITHIN", "POS_ABOVE", "POS_STRADDLE", "POS_UNKNOWN"]

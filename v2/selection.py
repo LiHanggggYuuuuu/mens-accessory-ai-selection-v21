@@ -55,6 +55,16 @@ P_OFFER = "P01_PRODUCT_GRADE_OFFER"
 P_SPEC = "P02_SPEC_OR_MOQ"
 P_LINK = "P03_SOURCING_LINK_VERIFIED"
 P_MARGIN = "P04_MARGIN_PASS"
+P_SAMPLE = "P05_SAMPLE_VERIFIED"
+
+# 索样节点状态（选款合格 ≠ 摸过实物；视觉分只评图，必须留这道闸门）
+SAMPLE_NOT_REQUESTED = "NOT_REQUESTED"
+SAMPLE_REQUESTED = "REQUESTED"
+SAMPLE_RECEIVED = "RECEIVED"
+SAMPLE_VERIFIED = "VERIFIED"      # 实物与图一致、可批量下单
+SAMPLE_REJECTED = "REJECTED"      # 实物质感不符，淘汰
+SAMPLE_STATES = (SAMPLE_NOT_REQUESTED, SAMPLE_REQUESTED, SAMPLE_RECEIVED,
+                 SAMPLE_VERIFIED, SAMPLE_REJECTED)
 
 
 def _parse(ts: str | None) -> datetime | None:
@@ -345,20 +355,40 @@ def evaluate_selection(product: dict, evidence: list, cfg: dict | None = None, *
     }
 
 
-def purchase_ready(selection: dict, sourcing: dict, *, margin_passed: bool | None) -> dict:
-    """采购就绪：SELECTED + 商品级货源 + 报价规格 + 有效链接 + 利润通过（§5.3）。"""
+def normalize_sample_status(value) -> str:
+    """索样状态归一：未知/非法值一律落到 NOT_REQUESTED，**绝不当成已验样**。
+
+    为什么必须严格：视觉分只评商品图（义乌购多为精修图，¥1.5 的合金件能拿 14 分），
+    实物与图不一致是这类货源的主要风险。把空值读成「已验样」等于放行未摸过的货。
+    """
+    v = str(value or "").strip().upper()
+    return v if v in SAMPLE_STATES else SAMPLE_NOT_REQUESTED
+
+
+def purchase_ready(selection: dict, sourcing: dict, *, margin_passed: bool | None,
+                   require_sample: bool = False) -> dict:
+    """采购就绪：SELECTED + 商品级货源 + 报价规格 + 有效链接 + 利润通过（§5.3）。
+
+    `require_sample=True` 时再加一道 `P05_SAMPLE_VERIFIED`：合格只能说明「图看着行」，
+    真实下单前必须验过样品。默认关闭以保持旧口径（存量调用方不因新增闸门而中断），
+    **正式采购链路必须显式开启**。
+    """
     checks = {
         P_OFFER: bool(sourcing.get("product_grade_offer")),
         P_SPEC: bool(sourcing.get("spec_known")),
         P_LINK: str(sourcing.get("sourcing_link_state") or "").upper() == "VALID",
         P_MARGIN: margin_passed is True,
     }
+    sample_state = normalize_sample_status(sourcing.get("sample_status"))
+    if require_sample:
+        checks[P_SAMPLE] = sample_state == SAMPLE_VERIFIED
     selected = selection.get("selection_status") == SELECTED
     ok = selected and all(checks.values())
     missing = [k for k, v in checks.items() if not v]
     if not selected:
         missing.insert(0, "SELECTION_NOT_SELECTED")
     return {"purchase_ready": bool(ok), "checks": checks, "missing": missing,
+            "sample_status": sample_state,
             "reason": "可采购" if ok else "未就绪：" + "、".join(missing)}
 
 
@@ -386,4 +416,6 @@ def selection_rule_table() -> list:
         {"rule": P_SPEC, "layer": "purchase", "desc": "有规格或起订量"},
         {"rule": P_LINK, "layer": "purchase", "desc": "货源链接已核验在售"},
         {"rule": P_MARGIN, "layer": "purchase", "desc": "基础贡献率 ≥10%"},
+        {"rule": P_SAMPLE, "layer": "purchase",
+         "desc": "样品已验（实物与图一致）；仅 require_sample=True 时生效"},
     ]

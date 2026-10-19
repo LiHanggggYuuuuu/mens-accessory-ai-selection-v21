@@ -1,0 +1,116 @@
+# -*- coding: utf-8 -*-
+"""批发价 → 零售价推导与价位带落点（不联网）。
+
+单测要钉住的两条纪律：
+1. **价格带未设限（None）时不得给出任何带结论** —— 店主拍板不设限，
+   若这里偷偷按 50–300 判定，会把「价格看起来不合适」变成隐藏闸门；
+2. **缺价不猜、非法倍率直接报错** —— 用 0 或空价算出「毛利 100%」是最典型的假结论。
+"""
+import os
+import sys
+import unittest
+
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, BASE)
+
+from v2 import pricing  # noqa: E402
+
+
+class TestEstimateRetail(unittest.TestCase):
+
+    def test_区间按倍率放大(self):
+        e = pricing.estimate_retail(10.0, 12.0, markup=3.0)
+        self.assertEqual((e["retail_low"], e["retail_high"]), (30.0, 36.0))
+        self.assertEqual((e["cost_low"], e["cost_high"]), (10.0, 12.0))
+
+    def test_只有最低价时按单价处理(self):
+        e = pricing.estimate_retail(10.99, None, markup=3.0)
+        self.assertEqual((e["retail_low"], e["retail_high"]), (32.97, 32.97))
+
+    def test_缺价不猜(self):
+        e = pricing.estimate_retail(None, None)
+        self.assertIsNone(e["retail_low"])
+        self.assertEqual(e["reason"], "缺有效进价")
+
+    def test_零价视为无效(self):
+        self.assertIsNone(pricing.estimate_retail(0, 0)["retail_low"])
+
+    def test_非法倍率抛错(self):
+        with self.assertRaises(ValueError):
+            pricing.estimate_retail(10, 12, markup=0)
+        with self.assertRaises(ValueError):
+            pricing.estimate_retail(10, 12, markup=-2)
+
+    def test_高价低于低价时被修正(self):
+        e = pricing.estimate_retail(12.0, 10.0, markup=2.0)
+        self.assertLessEqual(e["retail_low"], e["retail_high"])
+
+
+class TestRequiredMarkup(unittest.TestCase):
+
+    def test_按最高进价算最乐观倍率(self):
+        # ¥0.9 卖到 ¥50 需要 55.6 倍 —— 这不是定价策略问题，是货源档次不匹配
+        self.assertEqual(pricing.required_markup(0.5, 0.9, 50), 55.6)
+
+    def test_正常货源的倍率个位数(self):
+        self.assertEqual(pricing.required_markup(24.5, 25.5, 50), 2.0)
+
+    def test_缺价或没有价格带时返回None(self):
+        self.assertIsNone(pricing.required_markup(None, None, 50))
+        self.assertIsNone(pricing.required_markup(10, 12, None))
+
+
+class TestBandPosition(unittest.TestCase):
+
+    def test_未设价格带一律UNKNOWN(self):
+        self.assertEqual(pricing.band_position(30, 36, None), pricing.POS_UNKNOWN)
+        self.assertEqual(pricing.band_position(30, 36, []), pricing.POS_UNKNOWN)
+
+    def test_四档落点(self):
+        self.assertEqual(pricing.band_position(2.5, 4.5, (50, 300)), pricing.POS_BELOW)
+        self.assertEqual(pricing.band_position(73.5, 76.5, (50, 300)), pricing.POS_WITHIN)
+        self.assertEqual(pricing.band_position(400, 500, (50, 300)), pricing.POS_ABOVE)
+        self.assertEqual(pricing.band_position(46.8, 70.8, (50, 300)), pricing.POS_STRADDLE)
+
+    def test_等于下限算带内(self):
+        self.assertEqual(pricing.band_position(50, 60, (50, 300)), pricing.POS_WITHIN)
+
+
+class TestRetailEconomics(unittest.TestCase):
+
+    def test_低价货三倍加价被判硬拒(self):
+        # ¥0.5–0.9 三倍卖 ¥1.5–2.7，¥3 运费就吃穿 —— 与「视觉 15 分」无关
+        e = pricing.retail_economics(0.5, 0.9, markup=3.0, band=(50, 300))
+        self.assertEqual(e["verdict"], pricing.VERDICT_HARD_REJECT)
+        self.assertLess(e["conservative_rate"], 0)
+        self.assertEqual(e["band_position"], pricing.POS_BELOW)
+
+    def test_中价货三倍加价可通过(self):
+        e = pricing.retail_economics(24.5, 25.5, markup=3.0, band=(50, 300))
+        self.assertEqual(e["verdict"], pricing.VERDICT_PASS)
+        self.assertEqual(e["band_position"], pricing.POS_WITHIN)
+
+    def test_不设价格带时不算落点但仍算毛利(self):
+        e = pricing.retail_economics(24.5, 25.5, markup=3.0, band=None)
+        self.assertEqual(e["band_position"], pricing.POS_UNKNOWN)
+        self.assertIsNotNone(e["conservative_rate"])
+
+    def test_缺价时不给结论(self):
+        e = pricing.retail_economics(None, None, markup=3.0, band=(50, 300))
+        self.assertEqual(e["verdict"], pricing.VERDICT_UNKNOWN)
+        self.assertIsNone(e["conservative_rate"])
+
+
+class TestSummarizeRetail(unittest.TestCase):
+
+    def test_按倍率分档计数(self):
+        rows = [{"price_low": 0.5, "price_high": 0.9},
+                {"price_low": 24.5, "price_high": 25.5}]
+        s = pricing.summarize_retail(rows, band=(50, 300))
+        self.assertEqual(s["counts"][3.0][pricing.VERDICT_HARD_REJECT], 1)
+        self.assertEqual(s["counts"][3.0][pricing.VERDICT_PASS], 1)
+        self.assertIn("不参与选款判定", s["note"])
+
+
+if __name__ == "__main__":
+    unittest.main()
