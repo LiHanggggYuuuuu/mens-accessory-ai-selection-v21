@@ -95,6 +95,22 @@ def _clean_input_dir(input_dir: str, retries: int = 3) -> bool:
     return False
 
 
+def cmd_browser_check(args):
+    """[V2.1] 浏览器能力体检：Playwright/Chromium/页面渲染/登录状态。
+
+    只报能力与页面状态，**不读取、不输出**任何 cookie 或账号凭证。
+    退出码：0=BROWSER_OK，2=可用但未完全渲染/需人工，3=UNSUPPORTED。
+    """
+    from v2 import browser_check
+    res = browser_check.run(getattr(args, "url", None),
+                            timeout=int(getattr(args, "timeout", 90) or 90))
+    print(json.dumps(res, ensure_ascii=False, indent=2 if not getattr(args, "json", False) else None))
+    if not getattr(args, "json", False):
+        print(browser_check.summary_line(res), file=sys.stderr)
+    return 0 if res.get("verdict") == "BROWSER_OK" else (
+        3 if res.get("verdict") == "UNSUPPORTED" else 2)
+
+
 def cmd_run(args):
     dao = Dao()
     summary = run_workflow(args.batch_id, dao.db_path)
@@ -394,6 +410,11 @@ def main():
     p_check.add_argument("--live", action="store_true",
                          help="在线体检（发少量请求验证权限/结构/能力）")
     p_check.add_argument("--source", default=None, help="只体检指定 source_id")
+    p_bw = sub.add_parser("browser-check",
+                          help="[V2.1] 浏览器能力体检（Playwright/Chromium/页面渲染）")
+    p_bw.add_argument("--url", default=None, help="要打开的目标页面（默认义乌购搜索页）")
+    p_bw.add_argument("--timeout", type=int, default=90, help="体检超时秒数（默认 90）")
+    p_bw.add_argument("--json", action="store_true", help="单行 JSON 输出")
     p_run = sub.add_parser("run", help="运行完整工作流")
     p_run.add_argument("--batch-id", default=None)
     p_run.add_argument("--keep-input", action="store_true",
@@ -547,6 +568,7 @@ def main():
     handler = {
         "init-db": cmd_init_db,
         "check": cmd_check,
+        "browser-check": cmd_browser_check,
         "run": cmd_run,
         "report": cmd_report,
         "review": cmd_review,
