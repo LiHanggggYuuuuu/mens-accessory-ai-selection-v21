@@ -43,6 +43,9 @@ MAX_PAGE_SIZE = 60
 # 报价合理性上限（元）：实测存在 sellPrice=99999999 分（999999.99 元）的占位价，
 # 这类值不是真实报价，必须置空并显式标注，不能当成「很贵的货源」参与利润计算。
 MAX_SANE_PRICE = 100000.0
+# 库存合理性上限（件）：实测出现 9996275、214982509 这类不可能的数量，
+# 只能当「有货」信号，不能当真实库存写进采购判断。
+MAX_SANE_STOCK = 1000000
 
 HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -419,6 +422,7 @@ def parse_detail(payload: dict) -> dict:
         "start_num": start_number,
         "sku_count": len(skus),
         "sku_stock": sku_stock,
+        "stock_abnormal": sku_stock > MAX_SANE_STOCK,
         "specs": specs[:20],
         "spec": "; ".join(specs[:3]) if specs else None,
         "material": props.get("材质"),

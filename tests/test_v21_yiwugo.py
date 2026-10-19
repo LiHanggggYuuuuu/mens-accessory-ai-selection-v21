@@ -284,6 +284,21 @@ class TestDetail(unittest.TestCase):
         self.assertEqual(av["state"], yiwugo.AVAIL_UNKNOWN)
         self.assertEqual(av["tier"], yiwugo.TIER_OUT_OF_STOCK)
 
+    def test_库存数值异常被标记但仍算有货(self):
+        """实测出现 9996275 / 214982509 这类不可能库存：数量不可信，但有货信号成立。"""
+        payload = {
+            "code": "1",
+            "content": {**DETAIL_OK["content"],
+                        "detail": {**DETAIL_OK["content"]["detail"],
+                                   "productPropertySkuBoList": [
+                                       {"price": 150, "stock": 9996275,
+                                        "propertyValues": "银色"}]}},
+        }
+        rec = yiwugo.parse_detail(payload)
+        self.assertTrue(rec["stock_abnormal"])
+        self.assertEqual(rec["availability"]["state"], yiwugo.AVAIL_AVAILABLE)
+        self.assertEqual(rec["availability"]["tier"], yiwugo.TIER_IN_STOCK)
+
     def test_有库存时分级为IN_STOCK(self):
         av = yiwugo.parse_detail(DETAIL_OK)["availability"]
         self.assertEqual(av["tier"], yiwugo.TIER_IN_STOCK)
