@@ -27,7 +27,8 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE_DIR)
 sys.path.insert(0, os.path.join(BASE_DIR, "skills", "product-scorecard", "scripts"))
 
-from v2 import browser_check, config_v2, identity, selection, taxonomy, visual, yiwugo  # noqa: E402
+from v2 import (browser_check, config_v2, identity, link_probe, selection, taxonomy,
+                visual, yiwugo)  # noqa: E402
 from v2.categories import load_registry  # noqa: E402
 from v2.store import Store  # noqa: E402
 
@@ -464,6 +465,26 @@ def render_report(result: dict, meta: dict) -> str:
                          f"{p['start_num'] or '—'} | {p['sku_stock'] or '—'} | "
                          f"[详情]({p['product_url']}) |")
         lines.append("")
+    lk = meta.get("link_check") or {}
+    lines.append("## 3.1 链接可打开性核验（真实浏览器）")
+    lines.append("")
+    if not lk.get("available"):
+        lines.append(f"- 未核验：{lk.get('note') or '环境不具备'}（**不推断为打不开**）")
+    elif not lk.get("total"):
+        lines.append("- 本批无合格款，无需核验。")
+    else:
+        lines.append(f"- 共核验 {lk['total']} 条：可打开 **{lk.get('openable')}**、"
+                     f"打开但标题未确认 {lk.get('unverified')}、打不开 **{lk.get('broken')}**")
+        lines.append("")
+        lines.append("| 商品 | HTTP | 页面标题 | 有价格 | 有采购入口 | 下架提示 | 结论 |")
+        lines.append("|---|---|---|---|---|---|---|")
+        for r in lk.get("results", []):
+            lines.append(
+                f"| {str(r.get('product_id'))} | {r.get('http_status')} | "
+                f"{(r.get('page_title') or '')[:30]} | {'是' if r.get('price_hit') else '否'} | "
+                f"{'是' if r.get('buy_hint') else '否'} | "
+                f"{'、'.join(r.get('delisted_hint') or []) or '无'} | {r.get('verdict')} |")
+    lines.append("")
     lines.append("## 4. 缺口与原因（按类）")
     lines.append("")
     for r in result["categories"]:
@@ -571,6 +592,13 @@ def main() -> int:
         categories.append(res)
 
     total_selected = sum(r["funnel"]["selected"] for r in categories)
+    # 链接可打开性：店主硬指标，只对合格款用真实浏览器核验（环境不具备则如实标未核验）
+    _log("=== 链接可打开性核验（真实浏览器）===")
+    link_check = link_probe.probe(
+        [{"product_id": p["product_id"], "title": p["title"], "product_url": p["product_url"]}
+         for r in categories for p in r["selected"]])
+    _log(f"  {link_check.get('openable')}/{link_check.get('total')} 可打开；"
+         f"未核验={link_check.get('unverified')}；失败={link_check.get('broken')}")
     finished = _now()
     meta = {
         "batch_id": BATCH_ID, "run": RUN_TAG,
@@ -585,6 +613,7 @@ def main() -> int:
         "visual_attempts": VISUAL_STATS["attempts"],
         "visual_recovered": VISUAL_STATS["recovered"],
         "browser": browser, "mapping_errors": mapping_errors,
+        "link_check": link_check,
         "db_path": os.path.relpath(DB_PATH, BASE_DIR).replace(os.sep, "/"),
     }
     result = {"batch_id": BATCH_ID, "target_per_sub": TARGET,
