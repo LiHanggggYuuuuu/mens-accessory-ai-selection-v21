@@ -267,11 +267,16 @@ def normalize_items(items: list, query: str, limit: int = 3) -> list:
             continue
         title = str(p.get("title") or p.get("name") or "").strip()
         url = str(p.get("detailUrl") or p.get("url") or p.get("offer_url") or "")
+        st = p.get("stats") if isinstance(p.get("stats"), dict) else {}
         out.append({
             "category": query,
             "sourcing_cost": cost,
             "source_shop": f"1688:{title[:40]}" if title else "1688",
             "offer_url": url,
+            # 1688 自带类目（比标题关键词可靠，可用于剔除服装等不相关品类）
+            "source_category": str(st.get("categoryName") or "").strip(),
+            "offer_sales_text": st.get("totalSales"),
+            "offer_good_rate": st.get("goodRates"),
         })
         if len(out) >= limit:
             break

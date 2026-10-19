@@ -104,7 +104,12 @@ def filter_relevant(rows: list, sid: str) -> tuple[list, int]:
             continue
         title = str(row.get("source_shop") or "")
         kw = match_keyword(title, sid)
-        if kw is None or apparel_conflict(title):
+        # 1688 自带类目优先：实测「男士袖扣」会返回男式衬衫/风衣（搜索排序差），
+        # 标题里可能不含品类词，靠类目字段能直接判掉服装
+        if apparel_conflict(title) or apparel_conflict(str(row.get("source_category") or "")):
+            dropped += 1
+            continue
+        if kw is None:
             dropped += 1
             continue
         kept.append({**row, "relevance": RELEVANT, "matched_keyword": kw})
