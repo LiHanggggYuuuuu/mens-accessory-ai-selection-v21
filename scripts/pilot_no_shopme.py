@@ -69,6 +69,9 @@ DETAIL_INTERVAL = 0.8
 # 视觉调用是**瞬时性**失败（实测同一张图重试即成功），必须重试：
 # 不重试会把「调用失败」误记成「视觉不达标」，直接压低合格款数。
 VISUAL_RETRY_BACKOFF = (5, 15)   # 第 2、3 次尝试前的等待秒数（共最多 3 次尝试）
+# 每件重复评估次数：>1 时取中位数（实测单次评分 σ≈2.26，20% 跨门槛翻转）。
+# 注意：cost 按倍数增长，额度仍按「件」计，但真实调用次数 = 件数 × repeats。
+VISUAL_REPEATS = int(os.environ.get("PILOT_VISUAL_REPEATS", 1))
 
 
 def _now() -> str:
@@ -186,6 +189,23 @@ def assess_visual(items: list, cfg: dict) -> dict:
     limit = min(MAX_VISUAL_PER_SUB, int(cfg.get("visual_call_limit", 60)))
     out = {}
     for it in items[:limit]:
+        if VISUAL_REPEATS > 1:
+            # 稳定性模式：一件评 N 次取中位数（失败样本不补 0）
+            import visual_assess  # noqa: E402
+
+            r = visual_assess.assess_stable(
+                {"product_name": it["title"], "image_url": it["image_url"]},
+                repeats=VISUAL_REPEATS, interval=2.0, threshold=12)
+            VISUAL_STATS["attempts"] += int(r.get("attempts") or VISUAL_REPEATS)
+            VISUAL_STATS["items"] += 1
+            if r.get("status") != "ok":
+                VISUAL_STATS["recovered"] += 0
+            out[it["product_key"]] = r
+            _log(f"    visual {it['product_id']} -> {r.get('status')} "
+                 f"{r.get('visual_score', '-')} 样本{r.get('samples')} "
+                 f"agreement={r.get('agreement')}")
+            continue
+
         r, attempts = None, 0
         for wait in (0,) + VISUAL_RETRY_BACKOFF:
             if wait:
@@ -269,6 +289,9 @@ def evaluate_sub(sub: str, candidates: list, cfg: dict, store: Store, reg) -> di
             "visual_score": res.get("visual_score"), "visual_status": vis.get("status"),
             "visual_reason": vis.get("reason"), "visual_attempts": vis.get("attempts", 0),
             "visual_in_budget": in_budget,
+            "visual_samples": vis.get("samples"),
+            "visual_agreement": vis.get("agreement"),
+            "visual_unstable": bool(vis.get("unstable")),
             "style_tag": vis.get("style_tag"),
             "availability": res.get("availability_status"),
             "availability_reason": res.get("availability_reason"),
@@ -332,6 +355,7 @@ def evaluate_sub(sub: str, candidates: list, cfg: dict, store: Store, reg) -> di
                                             and r["visual_status"] != "ok"),
             "visual_not_assessed": sum(1 for r in rows if not r.get("visual_in_budget")),
             "visual_pass_12": sum(1 for r in rows if (r["visual_score"] or 0) >= 12),
+            "visual_borderline": sum(1 for r in rows if r.get("visual_unstable")),
             "availability_available": sum(1 for r in rows
                                           if r["availability"] == selection.AVAIL_AVAILABLE),
             "unique_styles": len({r["style_cluster"] for r in rows if r["style_cluster"]}),
@@ -391,12 +415,23 @@ def render_report(result: dict, meta: dict) -> str:
     if meta.get("visual_limit_overridden"):
         lines.append(f"- ⚠️ 本批视觉额度被显式放宽到 {meta['visual_limit']} 件/批"
                      "（配置默认 60），属**补充采样**，不代表默认预算下的结果")
+    repeats = int(meta.get("visual_repeats", 1) or 1)
+    if repeats > 1:
+        lines.append(f"- 视觉判定：每件重复 {repeats} 次取**中位数**（单次评分 σ≈2.3，"
+                     "不重复会把噪声当结论）")
     lines.extend(["", "## 1. 结论", ""])
     met = [r for r in result["categories"] if r["funnel"]["selected"] >= TARGET]
     lines.append(f"- 10 类中 **{len(met)}/10** 达到「每类 {TARGET} 个不同合格款式」；"
                  f"合计合格款 **{result['total_selected']}** 个。")
     lines.append(f"- 缺口：**{10 - len(met)} 类**未达标；未达标原因见下表最后一列。")
     lines.append("- 口径：选款合格 ≠ 货源已确认 ≠ 可采购（本批未做采购审批，`purchase_ready` 恒为 0）。")
+    border = [(r["subcategory"], p) for r in result["categories"] for p in r["products"]
+              if p.get("visual_unstable")]
+    if border:
+        lines.append(f"- 边界件：**{len(border)} 件**重复评估分数跨 12 分门槛，"
+                     "已按中位数判定，建议人工复核：" +
+                     "、".join(f"{s}/{p['product_id']}" for s, p in border[:10]) +
+                     ("…" if len(border) > 10 else ""))
     lines.append("")
     lines.append("## 2. 每条小类漏斗")
     lines.append("")
@@ -546,6 +581,7 @@ def main() -> int:
         "visual_calls": visual_calls, "visual_limit": cfg.get("visual_call_limit"),
         "visual_limit_overridden": bool(visual_limit_override),
         "detail_per_sub": MAX_DETAIL_PER_SUB, "visual_per_sub": MAX_VISUAL_PER_SUB,
+        "visual_repeats": VISUAL_REPEATS,
         "visual_attempts": VISUAL_STATS["attempts"],
         "visual_recovered": VISUAL_STATS["recovered"],
         "browser": browser, "mapping_errors": mapping_errors,
