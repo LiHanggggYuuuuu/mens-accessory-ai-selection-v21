@@ -182,6 +182,16 @@ def freshness_summary(records: list, cfg: dict) -> dict:
     }
 
 
+def latest_discovery_path(base_dir: str | None = None) -> str | None:
+    """取最新一份品类发现产物（找不到返回 None，不编造「没有新小类」）。"""
+    d = base_dir or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                 "data", "category-discovery")
+    if not os.path.isdir(d):
+        return None
+    cands = sorted(f for f in os.listdir(d) if f.startswith("pending_categories_"))
+    return os.path.join(d, cands[-1]) if cands else None
+
+
 def generate_v21(batch_id: str, *, store=None, reg=None, cfg=None,
                  data_batch_id: str | None = None, discovery_path: str | None = None,
                  exemptions_path: str | None = None, batch_meta: dict | None = None,
@@ -210,12 +220,15 @@ def generate_v21(batch_id: str, *, store=None, reg=None, cfg=None,
     scope = res.get("scope") or {}
     records, coverage = res["records"], res["coverage_v21"]
     src = data_batch_id or batch_id
+    if discovery_path is None:
+        discovery_path = latest_discovery_path()
     meta = dict(batch_meta or {})
     meta.setdefault("batch_id", batch_id)
     meta.setdefault("majors", scope.get("majors"))
+    disc = discovery_from_pending(discovery_path, records, scope)
     payload = build_v21_report(
         meta, records, coverage,
-        discovery=discovery_from_pending(discovery_path, records, scope),
+        discovery=disc,
         health=health, capacity=_capacity(records, scope, cfg),
         budget=store.budget_state_v21(batch_id, cfg), cfg=cfg,
         gaps=gap_details_from_tasks(store.list_tasks(src)))
@@ -223,7 +236,7 @@ def generate_v21(batch_id: str, *, store=None, reg=None, cfg=None,
     return {"batch_id": batch_id, "data_batch_id": src, "records": len(records),
             "coverage": coverage, "goal": coverage.get("goal"),
             "freshness": payload["freshness"], "capacity": payload["capacity"],
-            "budget": payload["budget"], "paths": paths}
+            "budget": payload["budget"], "discovery": disc, "paths": paths}
 
 
 def _capacity(records: list, scope: dict, cfg: dict) -> dict:
@@ -308,10 +321,18 @@ def discovery_from_pending(path: str | None, records: list, scope: dict, *,
     if not (path and os.path.exists(path)):
         # 没有产物 ≠ 没有新小类；只能说没跑
         executed = executed and bool(raw)
-    return discovery_summary(props, executed=bool(executed or raw),
+    out = discovery_summary(props, executed=bool(executed or raw),
                             blocked_reason=blocked_reason,
                             directions=directions, remaining_directions=remaining_directions,
                             scope=scope)
+    out["artifact_path"] = path or ""
+    # 全部候选在本批观测里 0 命中 → 多半是「产物来自另一批语料」（例如本批标题以英文为主），
+    # 这跟「市场没有供给」是两件事，必须显式说明，否则会被读成「没有新小类」
+    if props and not out["pending_confirmation"] and all(
+            p.get("distinct_products") == 0 for p in props):
+        out["warning"] = ("候选词在本批观测标题中命中 0 件：该产物来自另一批语料，"
+                          "需用当前来源重跑探索才能验证供给；本结论不代表市场无供给")
+    return out
 
 
 
@@ -459,9 +480,21 @@ def _render_md(p: dict) -> str:
     d = p.get("discovery") or {}
     out.append(f"- 状态：`{d.get('status')}`"
                + (f"（{d.get('reason')}）" if d.get("reason") else ""))
+    pend = d.get("pending_confirmation") or []
+    insuff = d.get("insufficient") or []
     if d.get("proposals"):
-        out.append(f"- 待确认候选 {len(d['proposals'])} 个："
-                   + "、".join(str(c.get("word")) for c in d["proposals"][:20]))
+        out.append(f"- 候选 {len(d['proposals'])} 个：**可提交确认 {len(pend)} 个**，"
+                   f"证据不足 {len(insuff)} 个（门槛：≥5 件不同商品且 ≥5 个不同款式、有图）")
+        if pend:
+            out.append("  - 待确认：" + "、".join(str(c.get("word")) for c in pend[:20]))
+        if insuff:
+            out.append("  - 证据不足（不进候选池）："
+                       + "、".join(str(c.get("word")) for c in insuff[:12])
+                       + ("…" if len(insuff) > 12 else ""))
+    if d.get("warning"):
+        out.append(f"- ⚠️ {d['warning']}")
+    if d.get("artifact_path"):
+        out.append(f"- 证据来源：`{os.path.basename(str(d['artifact_path']))}`")
     out.append(f"- 未确认前不改常规池：当前分母仍为 {len(p['slots'])} 个槽位")
     out.append("")
 
