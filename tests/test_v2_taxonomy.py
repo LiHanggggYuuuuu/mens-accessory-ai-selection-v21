@@ -6,7 +6,9 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from v2.taxonomy import classify_or_unclassified, classify_subcategory  # noqa: E402
+from v2.taxonomy import (classify_or_unclassified, classify_subcategory,  # noqa: E402
+                         evidence_quality, matched_specific_subcategories,
+                         EV_AMBIGUOUS, EV_SOLID)
 
 
 class TestTaxonomy(unittest.TestCase):
@@ -47,6 +49,22 @@ class TestTaxonomy(unittest.TestCase):
         sid, kw = classify_subcategory("男士领带夹商务")
         self.assertEqual(sid, "领带夹")
         self.assertEqual(kw, "领带夹")
+
+    # —— 证据强度：别让「第二种版型」被漏成确定证据 ——
+    def test_前进帽算报童帽别名(self):
+        """「前进帽」是 flat cap 的站内叫法，必须算第二个具体版型。
+
+        不加这条别名时，标题「…前进帽贝雷帽…」只命中贝雷帽，
+        会被当成贝雷帽的确定证据，把小类误升为 A 级（2026-10-20 实测）。
+        """
+        self.assertEqual(classify_subcategory("水洗前进帽 男")[0], "报童帽")
+        t = "跨境专供-帽子男时尚水洗前进帽贝雷帽盖茨比运动帽子"
+        self.assertEqual(sorted(matched_specific_subcategories(t)), ["报童帽", "贝雷帽"])
+        self.assertEqual(evidence_quality(t, "贝雷帽"), EV_AMBIGUOUS)
+
+    def test_单一版型才算确定证据(self):
+        self.assertEqual(evidence_quality("复古毛呢贝雷帽 男", "贝雷帽"), EV_SOLID)
+        self.assertEqual(evidence_quality("八角帽 报童帽", "报童帽"), EV_SOLID)
 
 
 if __name__ == "__main__":
