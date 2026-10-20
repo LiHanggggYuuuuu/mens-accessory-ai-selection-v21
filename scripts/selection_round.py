@@ -145,8 +145,8 @@ def build_report(items: list[dict]) -> tuple[str, dict]:
             }.get(entry.get("robust"), "—")
         L.append(f"## {major_of.get(sub, '')} · {sub}（{len(rows)} 件）")
         L.append("")
-        L.append("| # | 商品 | 视觉中位 | 批发价 | 3.5倍零售 | 贡献率 | 运费敏感 | 图 | 链接 | 索样 | 店主审核 |")
-        L.append("|---|---|---|---|---|---|---|---|---|---|---|")
+        L.append("| # | 商品 | 视觉中位 | 批发价 | 3.5倍零售 | 贡献率 | 运费敏感 | 备注 | 图 | 链接 | 索样 | 店主审核 |")
+        L.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
         for i, p in enumerate(rows, 1):
             cost_lo, cost_hi = p.get("price_low"), p.get("price_high")
             if cost_hi is None:
@@ -165,7 +165,7 @@ def build_report(items: list[dict]) -> tuple[str, dict]:
                 f"| {i} | {p.get('title', '')[:38]} | {p.get('median', '—')} | "
                 f"¥{cost_lo}–{cost_hi} | "
                 f"¥{econ.get('retail_low')}–{econ.get('retail_high')} | "
-                f"{contrib_s} | {ship_s} | {img_s} | "
+                f"{contrib_s} | {ship_s} | {p.get('adj_note') or '—'} | {img_s} | "
                 f"[开]({p.get('product_url', '')}) | 待发起 | ⬜ |")
         L.append("")
 
