@@ -189,11 +189,35 @@ def is_usable_for_product_margin(offer: dict, *, valid_days: int = 7) -> tuple[b
 MARKUP_CONSERVATIVE = 3.5     # 基准批发→零售倍率（2026-10-20 店主拍板取 3.5）
 MARKUP_AGGRESSIVE = 5.0       # 高倍率档（对照用，仍为假设）
 
+# ---------- 运费口径：平均值 + 敏感性 ----------
+# 运费是**唯一只能等实际采购才知道**的成本项：店主明确说「真正买了才知道」。
+# 所以不能只报一个平均值就把结论钉死 —— 固定运费对低价件是致命的
+# （¥3 运费对 ¥1 的货 = 吃掉 3 倍进价），必须给出「平均值上下浮动时结论会不会变」。
+ASSUMED_SHIPPING_COST = 3.0              # 小件快递首重均值，**假设**，首批采购后回填
+SHIPPING_COST_SOURCE = "ASSUMED_AVERAGE_PENDING_ACTUAL"
+PLATFORM_FEE_RATE = 0.05                 # 默认估计，非全平台实际费率（PRD §8.3）
+SHIPPING_SENSITIVITY_COSTS = (2.0, 2.5, 3.0, 3.5, 4.0)
+
+ROBUST_ALWAYS_PASS = "ALWAYS_PASS"        # 任何运费档都通过 → 结论不依赖运费
+ROBUST_SENSITIVE = "SENSITIVE"            # 结论随运费翻转 → 必须等实测
+ROBUST_ALWAYS_REJECT = "ALWAYS_REJECT"    # 任何运费档都硬拒 → 运费再低也跑不通，可直接剔
+
 POS_BELOW = "BELOW_BAND"          # 零售区间整体低于目标带下限
 POS_WITHIN = "WITHIN_BAND"        # 整体落在带内
 POS_ABOVE = "ABOVE_BAND"          # 整体高于带上限
 POS_STRADDLE = "STRADDLES_BAND"   # 跨越带的边界
 POS_UNKNOWN = "UNKNOWN"           # 缺价或未设价格带
+
+
+def default_cost_cfg(shipping_cost=None) -> dict:
+    """统一成本口径入口，避免各处各写一份 0.05 / 3.0。
+
+    回填时机：首批真实采购拿到运费后，只需改 `ASSUMED_SHIPPING_COST`，
+    报告与敏感性分析会一起跟着变（不要再散落硬编码）。
+    """
+    return {"platform_fee_rate": PLATFORM_FEE_RATE,
+            "shipping_cost": (ASSUMED_SHIPPING_COST if shipping_cost is None
+                              else float(shipping_cost))}
 
 
 def _cost_band(price_low, price_high) -> tuple[float, float] | None:
@@ -306,6 +330,7 @@ def summarize_retail(rows: list, *, band=None, cfg: dict | None = None,
 
     rows 需含 `price_low` / `price_high`（可选 `product_id` / `title`）。
     """
+    cfg = cfg or default_cost_cfg()
     items = []
     for r in rows:
         per = {m: retail_economics(r.get("price_low"), r.get("price_high"),
@@ -322,8 +347,69 @@ def summarize_retail(rows: list, *, band=None, cfg: dict | None = None,
                                VERDICT_UNKNOWN)}
     return {"items": items, "markups": list(markups),
             "band": list(band) if band else None, "counts": counts,
+            "shipping_cost": float(cfg.get("shipping_cost", ASSUMED_SHIPPING_COST)),
+            "shipping_cost_source": SHIPPING_COST_SOURCE,
             "note": ("加价倍率为假设值，未计退货损耗与推广费；"
+                     "运费为平均值假设（待首批采购回填）；"
                      "店主未设价格带，本表不参与选款判定")}
+
+
+def shipping_sensitivity(rows: list, *, band=None, markup: float = MARKUP_CONSERVATIVE,
+                         costs: tuple = SHIPPING_SENSITIVITY_COSTS) -> dict:
+    """固定倍率、只改运费，看判定会不会翻转。
+
+    为什么需要：运费是**唯一只能等实际采购才知道**的成本项，且对低价件是致命项
+    （¥3 运费对 ¥1 的货＝吃掉 3 倍进价）。只报一个平均值等于把未知当已知；
+    本函数回答「平均值上下浮动时，结论稳不稳」。
+
+    `robust` 三档：
+    - `ALWAYS_REJECT`：任何运费档都硬拒 → 运费再低也跑不通，可直接剔
+    - `ALWAYS_PASS`：任何运费档都通过 → 结论不依赖运费
+    - `SENSITIVE`：结论随运费变 → 必须等实测再定
+    """
+    costs = [float(c) for c in costs]
+    if not costs:
+        raise ValueError("costs 不能为空")
+
+    items = []
+    for r in rows:
+        per = {c: retail_economics(r.get("price_low"), r.get("price_high"), markup=markup,
+                                   band=band, cfg=default_cost_cfg(c))
+               for c in costs}
+        verdicts = {per[c].get("verdict") for c in costs}
+        if verdicts == {VERDICT_HARD_REJECT}:
+            robust = ROBUST_ALWAYS_REJECT
+        elif verdicts == {VERDICT_PASS}:
+            robust = ROBUST_ALWAYS_PASS
+        else:
+            robust = ROBUST_SENSITIVE
+        # 硬拒 ↔ 非硬拒 的翻越点（取相邻两档的运费区间）
+        flips = []
+        for i in range(1, len(costs)):
+            lo, hi = costs[i - 1], costs[i]
+            prev = per[lo].get("verdict") == VERDICT_HARD_REJECT
+            cur = per[hi].get("verdict") == VERDICT_HARD_REJECT
+            if prev != cur:
+                flips.append({"between": [lo, hi], "to": per[hi].get("verdict")})
+        items.append({
+            "product_id": r.get("product_id"), "title": r.get("title"),
+            "price_low": r.get("price_low"), "price_high": r.get("price_high"),
+            "required_markup": required_markup(r.get("price_low"), r.get("price_high"),
+                                               band[0] if band else None),
+            "by_cost": {c: {"retail_low": per[c].get("retail_low"),
+                            "conservative_rate": per[c].get("conservative_rate"),
+                            "verdict": per[c].get("verdict")} for c in costs},
+            "robust": robust, "flips": flips,
+        })
+
+    counts_by_cost = {c: {v: sum(1 for i in items if i["by_cost"][c]["verdict"] == v)
+                          for v in (VERDICT_PASS, VERDICT_CAUTION, VERDICT_HARD_REJECT,
+                                    VERDICT_UNKNOWN)} for c in costs}
+    robust_counts = {v: sum(1 for i in items if i["robust"] == v)
+                     for v in (ROBUST_ALWAYS_PASS, ROBUST_SENSITIVE, ROBUST_ALWAYS_REJECT)}
+    return {"markup": float(markup), "costs": costs, "band": list(band) if band else None,
+            "items": items, "counts_by_cost": counts_by_cost, "robust_counts": robust_counts,
+            "assumed_shipping_cost": ASSUMED_SHIPPING_COST}
 
 
 __all__ = ["compute_contribution", "Contribution", "offer_is_expired",
@@ -332,4 +418,7 @@ __all__ = ["compute_contribution", "Contribution", "offer_is_expired",
            "MATCH_VERIFIED_EQUIVALENT", "MATCH_POSSIBLE", "MATCH_CATEGORY_REFERENCE",
            "estimate_retail", "required_markup", "band_position", "retail_economics",
            "summarize_retail", "MARKUP_CONSERVATIVE", "MARKUP_AGGRESSIVE",
-           "POS_BELOW", "POS_WITHIN", "POS_ABOVE", "POS_STRADDLE", "POS_UNKNOWN"]
+           "POS_BELOW", "POS_WITHIN", "POS_ABOVE", "POS_STRADDLE", "POS_UNKNOWN",
+           "default_cost_cfg", "shipping_sensitivity", "ASSUMED_SHIPPING_COST",
+           "SHIPPING_COST_SOURCE", "SHIPPING_SENSITIVITY_COSTS", "PLATFORM_FEE_RATE",
+           "ROBUST_ALWAYS_PASS", "ROBUST_SENSITIVE", "ROBUST_ALWAYS_REJECT"]

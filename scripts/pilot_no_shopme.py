@@ -538,8 +538,10 @@ def render_report(result: dict, meta: dict) -> str:
                      f"¥{ref_band[0]}–{ref_band[1]} 作**参考**测算，"
                      "**不改任何合格状态**")
         lines.append(f"- 加价倍率：基准 **{m3:g} 倍**（店主 2026-10-20 拍板）、"
-                     f"对照 {m5:g} 倍（假设）；成本口径沿用 "
-                     "5% 平台费 + ¥3 运费；未计退货损耗与推广费，估算偏乐观")
+                     f"对照 {m5:g} 倍（假设）；成本口径 "
+                     f"{pricing.PLATFORM_FEE_RATE * 100:g}% 平台费 + "
+                     f"¥{pricing.ASSUMED_SHIPPING_COST:g} 运费"
+                     "（**平均值假设，待首批采购实测回填**）；未计退货损耗与推广费，估算偏乐观")
         lines.append("")
         lines.append(f"| 商品 | 批发价 | {m3:g} 倍零售 | {m3:g} 倍贡献率 | "
                      f"{m5:g} 倍零售 | {m5:g} 倍贡献率 | 进带所需倍率 |")
@@ -593,6 +595,42 @@ def render_report(result: dict, meta: dict) -> str:
         lines.append("- 反直觉但重要：**视觉分最高 ≠ 越能赚钱**。"
                      f"¥0.5–0.9 的戒指视觉 15 分，却因 ¥3 固定运费在 {m3:g} 倍加价下贡献率为负；"
                      "低客单价配固定运费，本身就是亏损结构")
+        lines.append("")
+    # ---- 2.4 运费敏感性：平均值不可靠时，哪些款还能定 ----
+    if sel_rows:
+        sens = pricing.shipping_sensitivity(sel_rows, band=ref_band)
+        costs = sens["costs"]
+        lines.append("### 2.4 运费敏感性：平均值上下浮动，结论会不会翻转")
+        lines.append("")
+        lines.append(f"- 运费取平均值 **¥{pricing.ASSUMED_SHIPPING_COST:g}**（小件首重常见区间 "
+                     f"¥{costs[0]:g}–{costs[-1]:g}）。**这是假设不是实测**——"
+                     "首批采购后才能回填，改 `pricing.ASSUMED_SHIPPING_COST` 重跑即可")
+        lines.append(f"- 在整个 ¥{costs[0]:g}–{costs[-1]:g} 区间内：**任何运费都通过 "
+                     f"{sens['robust_counts'][pricing.ROBUST_ALWAYS_PASS]} 款**、"
+                     f"**任何运费都亏 {sens['robust_counts'][pricing.ROBUST_ALWAYS_REJECT]} 款**、"
+                     f"结论随运费翻转 {sens['robust_counts'][pricing.ROBUST_SENSITIVE]} 款")
+        lines.append("")
+        head = " | ".join(f"¥{c:g}" for c in costs)
+        lines.append(f"| 商品 | 批发价 | {head} | 结论 |")
+        lines.append("|---|---|" + "---|" * len(costs) + "---|")
+        marks = {pricing.VERDICT_PASS: "✅", pricing.VERDICT_CAUTION: "⚠️",
+                 pricing.VERDICT_HARD_REJECT: "❌", pricing.VERDICT_UNKNOWN: "—"}
+        label = {pricing.ROBUST_ALWAYS_PASS: "运费不影响",
+                 pricing.ROBUST_ALWAYS_REJECT: "**任何运费都亏**",
+                 pricing.ROBUST_SENSITIVE: "等实测"}
+        for it in sens["items"]:
+            cells = " | ".join(marks.get(it["by_cost"][c]["verdict"], "?") for c in costs)
+            price = (f"¥{it['price_low']}" if it.get("price_high") in (None, it.get("price_low"))
+                     else f"¥{it['price_low']}–{it['price_high']}")
+            tag = label[it["robust"]]
+            if it["flips"]:
+                f0 = it["flips"][0]["between"]
+                tag += f"（¥{f0[0]:g}→¥{f0[1]:g} 间翻转）"
+            lines.append(f"| {str(it['title'])[:24]} | {price} | {cells} | {tag} |")
+        lines.append("")
+        lines.append("- **怎么用这张表**：标「运费不影响」的款可以直接进名单；"
+                     "标「任何运费都亏」的款不用等运费实测就能剔；"
+                     "只有标「等实测」的款才依赖首批采购后的真实运费")
         lines.append("")
     lines.append("## 3. 合格款明细")
     lines.append("")

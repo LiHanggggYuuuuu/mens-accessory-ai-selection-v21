@@ -125,6 +125,61 @@ class TestSummarizeRetail(unittest.TestCase):
         self.assertEqual(s["markups"],
                          [pricing.MARKUP_CONSERVATIVE, pricing.MARKUP_AGGRESSIVE])
 
+    def test_成本口径来自常量(self):
+        """运费必须走 ASSUMED_SHIPPING_COST，不允许各调用点各写一份。"""
+        s = pricing.summarize_retail([{"price_low": 10.0}], band=(50, 300))
+        self.assertEqual(s["shipping_cost"], pricing.ASSUMED_SHIPPING_COST)
+        self.assertEqual(s["shipping_cost_source"], pricing.SHIPPING_COST_SOURCE)
+
+
+class TestShippingSensitivity(unittest.TestCase):
+    """运费是唯一「买了才知道」的成本，必须给出稳健性而非单点值。"""
+
+    def test_任何运费都亏的款被判ALWAYS_REJECT(self):
+        s = pricing.shipping_sensitivity([{"price_low": 0.5, "price_high": 0.9}],
+                                         band=(50, 300))
+        self.assertEqual(s["items"][0]["robust"], pricing.ROBUST_ALWAYS_REJECT)
+
+    def test_任何运费都过的款被判ALWAYS_PASS(self):
+        s = pricing.shipping_sensitivity([{"price_low": 24.5, "price_high": 25.5}],
+                                         band=(50, 300))
+        self.assertEqual(s["items"][0]["robust"], pricing.ROBUST_ALWAYS_PASS)
+
+    def test_结论随运费翻转的款被判SENSITIVE并给出翻转区间(self):
+        # ¥1.5 进价 × 3.5 = ¥5.25：运费越低越可能过 10% 门槛
+        s = pricing.shipping_sensitivity([{"price_low": 1.5}], band=(50, 300))
+        it = s["items"][0]
+        self.assertEqual(it["robust"], pricing.ROBUST_SENSITIVE)
+        self.assertTrue(it["flips"], "跨门槛却未记录翻转区间")
+        lo, hi = it["flips"][0]["between"]
+        self.assertLess(lo, hi)
+
+    def test_运费越低越容易通过(self):
+        """单调性：同款在同倍率下，运费下降不应让判定变差。"""
+        s = pricing.shipping_sensitivity([{"price_low": 1.63}],
+                                         costs=(4.0, 3.5, 3.0, 2.5, 2.0), band=(50, 300))
+        rates = [s["items"][0]["by_cost"][c]["conservative_rate"]
+                 for c in s["costs"]]
+        self.assertEqual(rates, sorted(rates), f"运费下降贡献率未上升：{rates}")
+
+    def test_缺价不给结论(self):
+        s = pricing.shipping_sensitivity([{"price_low": None}], band=(50, 300))
+        self.assertEqual(s["items"][0]["robust"], pricing.ROBUST_SENSITIVE)
+        for c in s["costs"]:
+            self.assertEqual(s["items"][0]["by_cost"][c]["verdict"],
+                             pricing.VERDICT_UNKNOWN)
+
+    def test_空运费档抛错(self):
+        with self.assertRaises(ValueError):
+            pricing.shipping_sensitivity([{"price_low": 10.0}], costs=())
+
+    def test_汇总计数自洽(self):
+        rows = [{"price_low": 0.5}, {"price_low": 24.5}]
+        s = pricing.shipping_sensitivity(rows, band=(50, 300))
+        self.assertEqual(sum(s["robust_counts"].values()), len(rows))
+        for c in s["costs"]:
+            self.assertEqual(sum(s["counts_by_cost"][c].values()), len(rows))
+
 
 if __name__ == "__main__":
     unittest.main()
