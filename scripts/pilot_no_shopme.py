@@ -531,15 +531,18 @@ def render_report(result: dict, meta: dict) -> str:
         econ = pricing.summarize_retail(sel_rows, band=ref_band,
                                         markups=(pricing.MARKUP_CONSERVATIVE,
                                                  pricing.MARKUP_AGGRESSIVE))
+        m3, m5 = pricing.MARKUP_CONSERVATIVE, pricing.MARKUP_AGGRESSIVE
         lines.append("## 2.3 批发价 × 加价倍率 → 能不能做成目标零售价（信息性，不参与判定）")
         lines.append("")
         lines.append(f"- 店主 `price_band` 为 `None`（**明确不设限**）；本节按口述目标成交价 "
                      f"¥{ref_band[0]}–{ref_band[1]} 作**参考**测算，"
                      "**不改任何合格状态**")
-        lines.append("- 加价倍率是**假设值**（3 倍 / 5 倍），成本口径沿用 "
+        lines.append(f"- 加价倍率：基准 **{m3:g} 倍**（店主 2026-10-20 拍板）、"
+                     f"对照 {m5:g} 倍（假设）；成本口径沿用 "
                      "5% 平台费 + ¥3 运费；未计退货损耗与推广费，估算偏乐观")
         lines.append("")
-        lines.append("| 商品 | 批发价 | 3 倍零售 | 3 倍贡献率 | 5 倍零售 | 5 倍贡献率 | 进带所需倍率 |")
+        lines.append(f"| 商品 | 批发价 | {m3:g} 倍零售 | {m3:g} 倍贡献率 | "
+                     f"{m5:g} 倍零售 | {m5:g} 倍贡献率 | 进带所需倍率 |")
         lines.append("|---|---|---|---|---|---|---|")
         for it in econ["items"]:
             e3, e5 = it["by_markup"][pricing.MARKUP_CONSERVATIVE], \
@@ -565,10 +568,10 @@ def render_report(result: dict, meta: dict) -> str:
         c5 = econ["counts"][pricing.MARKUP_AGGRESSIVE]
         over = [it for it in econ["items"]
                 if it["required_markup"] and it["required_markup"] >= 10]
-        lines.append(f"- 3 倍加价：通过 {c3[pricing.VERDICT_PASS]} 款、谨慎 "
+        lines.append(f"- {m3:g} 倍加价：通过 {c3[pricing.VERDICT_PASS]} 款、谨慎 "
                      f"{c3[pricing.VERDICT_CAUTION]} 款、**贡献率 <10% 硬拒 "
                      f"{c3[pricing.VERDICT_HARD_REJECT]} 款**")
-        lines.append(f"- 5 倍加价：通过 {c5[pricing.VERDICT_PASS]} 款、谨慎 "
+        lines.append(f"- {m5:g} 倍加价：通过 {c5[pricing.VERDICT_PASS]} 款、谨慎 "
                      f"{c5[pricing.VERDICT_CAUTION]} 款、硬拒 "
                      f"{c5[pricing.VERDICT_HARD_REJECT]} 款")
         if over:
@@ -576,17 +579,19 @@ def render_report(result: dict, meta: dict) -> str:
                          f"（最高 {max(i['required_markup'] for i in over)} 倍）"
                          "—— 这不是定价策略问题，是货源档次与目标客单价结构性错配，"
                          "靠调倍率解决不了")
-        pos5 = {}
-        for it in econ["items"]:
-            pos = it["by_markup"][pricing.MARKUP_AGGRESSIVE].get("band_position")
-            pos5[pos] = pos5.get(pos, 0) + 1
-        if any(pos5.values()):
-            lines.append(f"- 5 倍加价后的价位落点：带内 **{pos5.get(pricing.POS_WITHIN, 0)}** 款、"
-                         f"仍低于带下限 **{pos5.get(pricing.POS_BELOW, 0)}** 款、"
-                         f"跨越边界 {pos5.get(pricing.POS_STRADDLE, 0)} 款"
-                         "（低于下限＝即便 5 倍也卖不上 ¥50，不是倍率能解决）")
+        for m in (m3, m5):
+            pos = {}
+            for it in econ["items"]:
+                pp = it["by_markup"][m].get("band_position")
+                pos[pp] = pos.get(pp, 0) + 1
+            if not any(pos.values()):
+                continue
+            lines.append(f"- {m:g} 倍加价后的价位落点：带内 **{pos.get(pricing.POS_WITHIN, 0)}** 款、"
+                         f"仍低于带下限 **{pos.get(pricing.POS_BELOW, 0)}** 款、"
+                         f"跨越边界 {pos.get(pricing.POS_STRADDLE, 0)} 款"
+                         f"（低于下限＝即便 {m:g} 倍也卖不上 ¥{ref_band[0]}，不是倍率能解决）")
         lines.append("- 反直觉但重要：**视觉分最高 ≠ 越能赚钱**。"
-                     "¥0.5–0.9 的戒指视觉 15 分，却因 ¥3 固定运费在 3 倍加价下贡献率为负；"
+                     f"¥0.5–0.9 的戒指视觉 15 分，却因 ¥3 固定运费在 {m3:g} 倍加价下贡献率为负；"
                      "低客单价配固定运费，本身就是亏损结构")
         lines.append("")
     lines.append("## 3. 合格款明细")

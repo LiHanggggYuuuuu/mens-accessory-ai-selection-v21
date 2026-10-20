@@ -186,8 +186,8 @@ def is_usable_for_product_margin(offer: dict, *, valid_days: int = 7) -> tuple[b
 # 纪律：店主 `price_band` 为 `None`（**明确不设限**），本段结果**不得**用于拒款；
 # 报告里只能作参考信息。加价倍率是假设值，不是实测。
 
-MARKUP_CONSERVATIVE = 3.0     # 常见批发→零售倍率（假设）
-MARKUP_AGGRESSIVE = 5.0       # 高倍率档（假设）
+MARKUP_CONSERVATIVE = 3.5     # 基准批发→零售倍率（2026-10-20 店主拍板取 3.5）
+MARKUP_AGGRESSIVE = 5.0       # 高倍率档（对照用，仍为假设）
 
 POS_BELOW = "BELOW_BAND"          # 零售区间整体低于目标带下限
 POS_WITHIN = "WITHIN_BAND"        # 整体落在带内

@@ -38,6 +38,14 @@ class TestEstimateRetail(unittest.TestCase):
     def test_非法倍率抛错(self):
         with self.assertRaises(ValueError):
             pricing.estimate_retail(10, 12, markup=0)
+
+    def test_默认倍率是店主拍板的3_5(self):
+        """钉住决策：2026-10-20 店主取 3.5。改这个常量必须同时改这条用例，
+        否则报告里的结论会跟着变而没人发现。"""
+        self.assertEqual(pricing.MARKUP_CONSERVATIVE, 3.5)
+        e = pricing.estimate_retail(10.0)
+        self.assertEqual(e["retail_low"], 35.0)
+        self.assertEqual(pricing.MARKUP_AGGRESSIVE, 5.0)
         with self.assertRaises(ValueError):
             pricing.estimate_retail(10, 12, markup=-2)
 
@@ -106,10 +114,16 @@ class TestSummarizeRetail(unittest.TestCase):
     def test_按倍率分档计数(self):
         rows = [{"price_low": 0.5, "price_high": 0.9},
                 {"price_low": 24.5, "price_high": 25.5}]
-        s = pricing.summarize_retail(rows, band=(50, 300))
+        s = pricing.summarize_retail(rows, band=(50, 300), markups=(3.0, 5.0))
         self.assertEqual(s["counts"][3.0][pricing.VERDICT_HARD_REJECT], 1)
         self.assertEqual(s["counts"][3.0][pricing.VERDICT_PASS], 1)
         self.assertIn("不参与选款判定", s["note"])
+
+    def test_默认档位跟随配置(self):
+        """默认 markups 必须来自常量，不能写死 3.0（否则改配置后报告悄悄不变）。"""
+        s = pricing.summarize_retail([{"price_low": 10.0}], band=(50, 300))
+        self.assertEqual(s["markups"],
+                         [pricing.MARKUP_CONSERVATIVE, pricing.MARKUP_AGGRESSIVE])
 
 
 if __name__ == "__main__":
