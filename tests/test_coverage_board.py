@@ -39,6 +39,17 @@ class Test分级(unittest.TestCase):
     def test_有合格才是达标(self):
         self.assertEqual(CB.level_of(_row("a", selected=1)), CB.LV_DONE)
 
+    def test_合格款全归属存疑不算达标(self):
+        row = _row("a", selected=1)
+        row["selected"] = [{"title": "美式复古遮阳帽 画家帽 鸭舌帽 贝雷帽"}]
+        self.assertEqual(CB.level_of(row), CB.LV_B)
+
+    def test_老批次没存歧义字段时现算(self):
+        row = _row("a", selected=1)
+        row["selected"] = [{"title": "渔夫帽男"}]
+        self.assertNotIn("ambiguous_selected", row)
+        self.assertEqual(CB.level_of(row), CB.LV_DONE)
+
     def test_缺可售证据算备选(self):
         self.assertEqual(CB.level_of(_row("a", pending=1)), CB.LV_B)
 

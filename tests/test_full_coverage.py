@@ -54,6 +54,18 @@ class Test状态判定(unittest.TestCase):
         self.assertEqual(st, FC.ST_OK)
         self.assertIn("合格 2", reason)
 
+    def test_合格款全归属存疑只能算A减(self):
+        """实测教训：棒球帽唯一合格款标题是「画家帽…贝雷帽」，不能据此宣布达标。"""
+        st, reason = FC.classify_sub_result(
+            self._res(selected=1, visual_in_budget=5), {}, ambiguous_selected=1)
+        self.assertEqual(st, FC.ST_OK_AMB)
+        self.assertIn("归属", reason)
+
+    def test_有确定归属的合格款就仍是A级(self):
+        st, _ = FC.classify_sub_result(
+            self._res(selected=2, visual_in_budget=5), {}, ambiguous_selected=1)
+        self.assertEqual(st, FC.ST_OK)
+
     def test_一件没评上不能算低分(self):
         st, _ = FC.classify_sub_result(self._res(visual_in_budget=0), {})
         self.assertEqual(st, FC.ST_NO_VISUAL)

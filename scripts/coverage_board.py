@@ -62,13 +62,26 @@ def load_rows(tags: list[str] | None) -> list[dict]:
     return rows
 
 
+def _ambiguous_selected(row: dict) -> int:
+    """合格款里标题还能归到别的小类的件数（老批次没存该字段就现算）。"""
+    if "ambiguous_selected" in row:
+        return int(row.get("ambiguous_selected") or 0)
+    n = 0
+    for p in row.get("selected") or []:
+        if len(taxonomy.matched_subcategories(p.get("title") or "")) > 1:
+            n += 1
+    return n
+
+
 def level_of(row: dict | None) -> str:
     if not row:
         return LV_TODO
     f = row.get("funnel") or {}
-    if int(f.get("selected") or 0) >= 1:
+    sel = int(f.get("selected") or 0)
+    if sel >= 1 and sel - _ambiguous_selected(row) >= 1:
         return LV_DONE
-    if int(f.get("pending_availability") or 0) >= 1 or int(f.get("research_only") or 0) >= 1:
+    if sel >= 1 or int(f.get("pending_availability") or 0) >= 1 \
+            or int(f.get("research_only") or 0) >= 1:
         return LV_B
     return LV_EMPTY
 
@@ -96,6 +109,9 @@ def build(tags: list[str] | None) -> tuple[list[dict], dict]:
         r = best.get(sub)
         lv = level_of(r)
         f = (r or {}).get("funnel") or {}
+        reason = (r or {}).get("reason", "本批未跑")
+        if lv == LV_B and int(f.get("selected") or 0) >= 1:
+            reason = "有合格款但归属存疑（标题还能归到别的小类），需人工确认"
         board.append({
             "major": major, "sub": sub, "level": lv,
             "tag": (r or {}).get("_tag", ""),
@@ -108,7 +124,7 @@ def build(tags: list[str] | None) -> tuple[list[dict], dict]:
             "pending": int(f.get("pending_availability") or 0),
             "research": int(f.get("research_only") or 0),
             "ambiguous": int((r or {}).get("ambiguous") or 0),
-            "reason": (r or {}).get("reason", "本批未跑"),
+            "reason": reason,
         })
     summary = {
         "total": len(board),

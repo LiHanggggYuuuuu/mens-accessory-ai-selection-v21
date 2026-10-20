@@ -50,7 +50,8 @@ ROOT = os.path.join(BASE_DIR, "data", "full_coverage")
 EXISTING_RAW_DIR = os.path.join(BASE_DIR, "data", "pilot_no_shopme", "raw", "full10")
 
 # 逐类状态（互斥，用于汇总「52 类里有多少已经至少有 1 件」）
-ST_OK = "OK_GE1"                  # A 级：至少 1 件合格
+ST_OK = "OK_GE1"                  # A 级：至少 1 件「归属确定」的合格款
+ST_OK_AMB = "OK_AMBIGUOUS"        # 有合格款，但全部标题还能归到别的小类（不算达标）
 ST_PENDING = "PENDING_AVAIL"      # 视觉过线但缺可售证据（备选，一步可复核）
 ST_RESEARCH = "RESEARCH_ONLY"     # 视觉 8–11（备选，需人工看图）
 ST_LOW_VISUAL = "LOW_VISUAL"      # 评了，但全部 <8
@@ -60,6 +61,7 @@ ST_DEFERRED = "DEFERRED"          # 本批额度不够，未处理
 
 ST_CN = {
     ST_OK: "A级合格",
+    ST_OK_AMB: "A-·归属存疑",
     ST_PENDING: "备选·缺可售",
     ST_RESEARCH: "备选·视觉8-11",
     ST_LOW_VISUAL: "视觉全低",
@@ -172,6 +174,12 @@ def ambiguous_count(products: list) -> int:
     return n
 
 
+def ambiguous_selected_count(selected: list) -> int:
+    """合格款里「标题还能归到别的小类」的件数（不算该类达标证据）。"""
+    return sum(1 for p in selected or []
+               if len(taxonomy.matched_subcategories(p.get("title") or "")) > 1)
+
+
 def accumulate_used(rows: list) -> int:
     """一批结果已消耗的视觉件数（额度用量的唯一来源）。
 
@@ -187,12 +195,21 @@ def accumulate_used(rows: list) -> int:
     return total
 
 
-def classify_sub_result(res: dict, cfg: dict) -> tuple[str, str]:
-    """把一个 evaluate_sub 的结果归到一个状态，并给出人话原因。"""
+def classify_sub_result(res: dict, cfg: dict, ambiguous_selected: int = 0) -> tuple[str, str]:
+    """把一个 evaluate_sub 的结果归到一个状态，并给出人话原因。
+
+    `ambiguous_selected` 是「标题还能归到别的小类」的合格款数。
+    实测教训（2026-10-20 棒球帽）：唯一合格款标题是「画家帽…贝雷帽」，
+    按它宣布棒球帽达标会虚报覆盖，所以这类只能算 A-（有款但归属存疑）。
+    """
     f = res["funnel"]
     rows = res["products"]
     if f["selected"] >= 1:
-        return ST_OK, f"合格 {f['selected']} 款"
+        solid = f["selected"] - max(0, int(ambiguous_selected))
+        if solid >= 1:
+            return ST_OK, f"合格 {f['selected']} 款（归属确定 {solid} 款）"
+        return ST_OK_AMB, (f"合格 {f['selected']} 款，但标题都还能归到别的小类，"
+                           "归属需人工确认")
     if f["visual_in_budget"] == 0:
         return ST_NO_VISUAL, "所有候选都未进入视觉额度或图片下载失败"
     if f["pending_availability"] >= 1:
@@ -234,12 +251,14 @@ def run_one(sub: str, major: str, *, source: str, per_sub: int, budget_left: int
                              visual_budget_left=budget_left)
     res["funnel"]["raw_unique"] = raw_unique
     used = res["funnel"]["visual_in_budget"]
-    status, reason = classify_sub_result(res, cfg)
+    amb_sel = ambiguous_selected_count(res["selected"])
+    status, reason = classify_sub_result(res, cfg, ambiguous_selected=amb_sel)
     return {"sub": sub, "major": major, "source": source, "status": status,
             "reason": reason, "funnel": res["funnel"], "selected": res["selected"],
             "products": res["products"], "queries": queries, "candidates": raw_unique,
             "visual_used": used, "prewarm": warm,
             "ambiguous": ambiguous_count(res["products"]),
+            "ambiguous_selected": amb_sel,
             "elapsed": round(time.time() - t0, 1)}
 
 
@@ -263,18 +282,53 @@ def plan(per_sub: int, repeats: int, only: set[str] | None, source: str) -> list
     return out
 
 
+def reclassify(tag: str, cfg: dict) -> list[dict]:
+    """只按已存结果重算状态，不调用模型也不发请求。
+
+    用途：判据变更（例如新增「归属确定才算达标」）后修正历史批次，
+    避免为了改一个判定再花几百次视觉调用。
+    """
+    work_dir = os.path.join(ROOT, "work", tag)
+    rows = []
+    for path in sorted(glob.glob(os.path.join(work_dir, "*.json"))):
+        with open(path, encoding="utf-8") as f:
+            row = json.load(f)
+        if row.get("status") == ST_DEFERRED:
+            rows.append(row)
+            continue
+        funnel = row.get("funnel") or {}
+        for k in ("selected", "visual_in_budget", "pending_availability",
+                  "research_only", "visual_pass_12"):
+            funnel.setdefault(k, 0)
+        products = row.get("products") or []
+        selected = row.get("selected") or []
+        amb_sel = ambiguous_selected_count(selected)
+        row["funnel"] = funnel
+        row["ambiguous"] = ambiguous_count(products)
+        row["ambiguous_selected"] = amb_sel
+        row["status"], row["reason"] = classify_sub_result(
+            {"funnel": funnel, "selected": selected, "products": products},
+            cfg, ambiguous_selected=amb_sel)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(row, f, ensure_ascii=False, indent=2)
+        rows.append(row)
+    return rows
+
+
 def render_report(rows: list[dict], meta: dict) -> str:
     L = []
     A = [r for r in rows if r["status"] == ST_OK]
-    B = [r for r in rows if r["status"] in (ST_PENDING, ST_RESEARCH)]
+    A2 = [r for r in rows if r["status"] == ST_OK_AMB]
+    B = [r for r in rows if r["status"] in (ST_PENDING, ST_RESEARCH)] + A2
     Z = [r for r in rows if r["status"] in (ST_LOW_VISUAL, ST_NO_VISUAL, ST_NO_CANDIDATE)]
     D = [r for r in rows if r["status"] == ST_DEFERRED]
     L.append(f"# 全品类覆盖跑批（{meta['tag']}）")
     L.append("")
     L.append(f"- 品类池 **{meta['pool_total']} 小类**；本批处理 **{len(rows)}** 类"
              f"（未处理 {meta['pool_total'] - len(rows)} 类）")
-    L.append(f"- **A 级（至少 1 款合格）{len(A)} 类**；B 级（有货但需一步人工/复核）"
-             f"**{len(B)} 类**；无 A/B **{len(Z)} 类**；额度不足未跑 **{len(D)} 类**")
+    L.append(f"- **A 级（至少 1 款归属确定的合格款）{len(A)} 类**；"
+             f"A- 归属存疑 **{len(A2)} 类**；B 级（缺可售证据 / 视觉 8–11）"
+             f"**{len(B) - len(A2)} 类**；无 A/B **{len(Z)} 类**；额度不足未跑 **{len(D)} 类**")
     L.append(f"- 参数：每类 {meta['per_sub']} 件、每件评 {meta['repeats']} 次、"
              f"本批视觉额度 {meta['budget']} 件（实际用 {meta['visual_used']}）")
     L.append(f"- 耗时 {meta['elapsed']} 秒；来源："
@@ -350,6 +404,8 @@ def main() -> int:
     ap.add_argument("--resume", action="store_true", help="跳过已有结果的小类")
     ap.add_argument("--no-prewarm", action="store_true",
                     help="跳过图片预热（默认先限速下载，避免 403 被记成视觉不达标）")
+    ap.add_argument("--reclassify", action="store_true",
+                    help="只按已存结果重算状态（不调模型、不发请求），用于判据变更后修正历史批次")
     args = ap.parse_args()
 
     only = {s.strip() for s in args.subs.split(",") if s.strip()}
@@ -381,6 +437,32 @@ def main() -> int:
     if not args.tag:
         print("跑批必须给 --tag（产物按标记隔离，避免互相覆盖）", file=sys.stderr)
         return 2
+
+    if args.reclassify:
+        rows = reclassify(args.tag, cfg)
+        report_dir = os.path.join(ROOT, "reports", args.tag)
+        os.makedirs(report_dir, exist_ok=True)
+        old = {}
+        meta_path = os.path.join(report_dir, "coverage.json")
+        if os.path.exists(meta_path):
+            with open(meta_path, encoding="utf-8") as f:
+                old = (json.load(f) or {}).get("meta") or {}
+        meta = {"tag": args.tag, "pool_total": len(pool_subs()),
+                "per_sub": old.get("per_sub", args.per_sub),
+                "repeats": old.get("repeats", args.repeats),
+                "budget": old.get("budget", budget),
+                "visual_used": accumulate_used(rows),
+                "elapsed": old.get("elapsed", 0),
+                "finished_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "config_hash": config_v2.config_hash(cfg)}
+        md = render_report(rows, meta)
+        with open(os.path.join(report_dir, "coverage.md"), "w", encoding="utf-8") as f:
+            f.write(md)
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump({"meta": meta, "rows": rows}, f, ensure_ascii=False, indent=2)
+        print(md)
+        print(f"\n重算完成（未调用模型）：{len(rows)} 类")
+        return 0
 
     work_dir = os.path.join(ROOT, "work", args.tag)
     report_dir = os.path.join(ROOT, "reports", args.tag)
