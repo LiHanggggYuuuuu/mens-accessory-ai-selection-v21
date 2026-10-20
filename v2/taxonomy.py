@@ -17,10 +17,14 @@ import re
 RULES: list[tuple[str, str]] = [
     # —— 指饰 ——
     ("印章戒", "印章戒"), ("开口戒", "开口戒"), ("素圈", "素圈"),
+    # 别名（2026-10-20 补）：站内真实标题常用「方戒」「光面戒指」，不补会永远归到「戒指」
+    ("方戒", "印章戒"), ("光面戒指", "素圈"),
     ("戒指", "戒指"), ("指环", "戒指"), ("ring", "戒指"),
     # —— 颈饰 ——
     ("古巴链", "古巴链"), ("蛇骨链", "蛇骨链"), ("锁骨链", "锁骨链"),
     ("毛衣链", "毛衣链"), ("吊坠", "吊坠"), ("pendant", "吊坠"),
+    # 别名：链型 + 项链 的组合写法（「古巴项链」不含连续的「古巴链」）
+    ("古巴项链", "古巴链"), ("蛇骨项链", "蛇骨链"), ("长项链", "毛衣链"),
     ("choker", "choker"), ("项圈", "choker"), ("颈链", "锁骨链"),
     ("项链", "项链"), ("necklace", "项链"), ("chain", "项链"),
     # —— 腕饰 ——
@@ -33,15 +37,22 @@ RULES: list[tuple[str, str]] = [
     ("棒球帽", "棒球帽"), ("鸭舌帽", "棒球帽"), ("baseball cap", "棒球帽"),
     ("渔夫帽", "渔夫帽"), ("bucket hat", "渔夫帽"),
     ("报童帽", "报童帽"), ("贝雷帽", "贝雷帽"), ("beret", "贝雷帽"),
+    # 别名：八角帽＝报童帽的站内常用叫法
+    ("八角帽", "报童帽"),
     ("冷帽", "冷帽"), ("毛线帽", "毛线帽"), ("针织帽", "毛线帽"), ("beanie", "冷帽"),
     ("墨镜", "墨镜"), ("太阳镜", "墨镜"), ("sunglass", "墨镜"),
     ("眼镜框", "眼镜框"), ("镜框", "镜框"), ("eyeglass frame", "镜框"),
+    # 别名：镜架＝镜框，不加则「镜架 男」整批落到未分类
+    ("镜架", "镜框"),
     ("帽子", "棒球帽"), ("cap", "棒球帽"), ("hat", "渔夫帽"),
     # —— 耳饰 ——
     ("耳钉", "耳钉"), ("耳环", "耳环"), ("耳夹", "耳夹"),
+    # 别名：耳骨夹＝耳夹的一个款式
+    ("耳骨夹", "耳夹"),
     ("earring", "耳钉"), ("ear stud", "耳钉"), ("ear cuff", "耳夹"),
     # —— 腰饰 ——
-    ("铆钉腰带", "铆钉腰带"), ("皮带", "皮带"), ("腰带", "皮带"), ("belt", "皮带"),
+    ("铆钉腰带", "铆钉腰带"), ("铆钉皮带", "铆钉腰带"),
+    ("皮带", "皮带"), ("腰带", "皮带"), ("belt", "皮带"),
     ("裤链", "裤链"), ("pants chain", "裤链"), ("wallet chain", "裤链"),
     ("腰链", "腰链"), ("钥匙链", "钥匙链"),
     # —— 脚部 ——
@@ -58,6 +69,8 @@ RULES: list[tuple[str, str]] = [
     ("口罩链", "口罩链"), ("口罩绳", "口罩链"), ("mask chain", "口罩链"),
     ("包挂", "包挂"), ("bag charm", "包挂"),
     ("眼镜链", "眼镜链"), ("glasses chain", "眼镜链"),
+    # 别名：墨镜链/墨镜挂链 常被「墨镜」抢走，长词优先才能归对
+    ("墨镜挂链", "眼镜链"), ("墨镜链", "眼镜链"),
     ("屁帘", "屁帘"),
     # —— 颈巾/方巾 ——
     ("bandana", "bandana"), ("方巾", "方巾"), ("头巾", "头巾"),
@@ -66,6 +79,14 @@ RULES: list[tuple[str, str]] = [
 
 # 只在标题里出现、但不构成品类的词（避免「口罩」被判成口罩链）
 _GUARD = re.compile(r"口罩(?!链|绳|挂)", re.I)
+
+# 通用词：只说明「是帽子」，不说明是哪一款。判定时让位于具体款式词，
+# 否则「贝雷帽…鸭舌帽」会被前面的「帽子/鸭舌帽」规则抢走（2026-10-20 实测）。
+_GENERIC = ("帽子", "帽", "hat", "cap", "headwear")
+
+
+def _is_generic(kw: str) -> bool:
+    return str(kw).lower() in _GENERIC
 
 # 服装类：不是配饰。降级通道会夹带（实测「男士帽子」返回毛衣/针织衫一批），
 # 必须在选品入口就剔除，而不是归到「未分类」再混进候选池。
@@ -84,6 +105,33 @@ class _Rules:
     def __init__(self, rules):
         # 长关键词优先，避免「手链」抢走「手链条」这类更具体表述
         self.rules = sorted(rules, key=lambda kv: -len(kv[0]))
+        self._order = {kw: i for i, (kw, _sid) in enumerate(self.rules)}
+
+    def matches(self, text: str) -> list[str]:
+        """标题命中的全部小类（按匹配优先级排序，去重保序）。
+
+        用途是**暴露歧义**而不改判定：义乌购标题常把多种款式堆在一起
+        （「贝雷帽…鸭舌帽」），只报一个类会让覆盖统计出现假达标。
+        """
+        raw = str(text or "")
+        if not raw.strip() or is_apparel(raw):
+            return []
+        low = raw.lower()
+        hits = []
+        for kw, sid in self.rules:
+            if kw not in low:
+                continue
+            if kw == "口罩" and _GUARD.search(raw):
+                continue
+            hits.append((kw, sid))
+        # 排序：具体词优先于通用词 → 词更长 → 出现更靠前 → 规则顺序
+        hits.sort(key=lambda kv: (_is_generic(kv[0]), -len(kv[0]), low.find(kv[0]),
+                                  self._order.get(kv[0], 999)))
+        out = []
+        for _kw, sid in hits:
+            if sid not in out:
+                out.append(sid)
+        return out
 
     def classify(self, text: str) -> tuple[str | None, str]:
         raw = str(text or "")
@@ -93,12 +141,18 @@ class _Rules:
             # 服装不是配饰：即使标题里堆了「方巾/肩章」等词也不归入配饰小类
             return None, "APPAREL"
         low = raw.lower()
+        best = None
         for kw, sid in self.rules:
-            if kw in low:
-                if kw == "口罩" and _GUARD.search(raw):
-                    continue
-                return sid, kw
-        return None, ""
+            if kw not in low:
+                continue
+            if kw == "口罩" and _GUARD.search(raw):
+                continue
+            key = (_is_generic(kw), -len(kw), low.find(kw), self._order.get(kw, 999))
+            if best is None or key < best[0]:
+                best = (key, sid, kw)
+        if best is None:
+            return None, ""
+        return best[1], best[2]
 
 
 _DEFAULT = _Rules(RULES)
@@ -112,3 +166,12 @@ def classify_subcategory(text: str, rules: _Rules | None = None) -> tuple[str | 
 def classify_or_unclassified(text: str, rules: _Rules | None = None) -> str:
     sid, _ = classify_subcategory(text, rules)
     return sid or "未分类"
+
+
+def matched_subcategories(text: str, rules: _Rules | None = None) -> list[str]:
+    """标题命中的全部小类（优先级从高到低）。
+
+    只用于**标注歧义**，不改变 `classify_subcategory` 的结果：
+    一个标题命中 ≥2 个小类时，把它当某个类的「达标证据」是不稳的。
+    """
+    return (rules or _DEFAULT).matches(text)
