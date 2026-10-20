@@ -62,15 +62,24 @@ def load_rows(tags: list[str] | None) -> list[dict]:
     return rows
 
 
-def _ambiguous_selected(row: dict) -> int:
-    """合格款里标题还能归到别的小类的件数（老批次没存该字段就现算）。"""
-    if "ambiguous_selected" in row:
-        return int(row.get("ambiguous_selected") or 0)
-    n = 0
+def _evidence(row: dict) -> dict:
+    """合格款的证据强度分布（老批次没存证据字段就现算）。"""
+    if isinstance(row.get("evidence"), dict):
+        ev = row["evidence"]
+        return {"solid": int(ev.get("solid") or 0),
+                "ambiguous": int(ev.get("ambiguous") or 0),
+                "generic_only": int(ev.get("generic_only") or 0)}
+    stats = {"solid": 0, "ambiguous": 0, "generic_only": 0}
+    sub = row.get("_sub") or ""
     for p in row.get("selected") or []:
-        if len(taxonomy.matched_subcategories(p.get("title") or "")) > 1:
-            n += 1
-    return n
+        q = taxonomy.evidence_quality(p.get("title") or "", sub)
+        if q == taxonomy.EV_SOLID:
+            stats["solid"] += 1
+        elif q == taxonomy.EV_AMBIGUOUS:
+            stats["ambiguous"] += 1
+        elif q == taxonomy.EV_GENERIC_ONLY:
+            stats["generic_only"] += 1
+    return stats
 
 
 def level_of(row: dict | None) -> str:
@@ -78,7 +87,7 @@ def level_of(row: dict | None) -> str:
         return LV_TODO
     f = row.get("funnel") or {}
     sel = int(f.get("selected") or 0)
-    if sel >= 1 and sel - _ambiguous_selected(row) >= 1:
+    if sel >= 1 and _evidence(row)["solid"] >= 1:
         return LV_DONE
     if sel >= 1 or int(f.get("pending_availability") or 0) >= 1 \
             or int(f.get("research_only") or 0) >= 1:
@@ -111,7 +120,14 @@ def build(tags: list[str] | None) -> tuple[list[dict], dict]:
         f = (r or {}).get("funnel") or {}
         reason = (r or {}).get("reason", "本批未跑")
         if lv == LV_B and int(f.get("selected") or 0) >= 1:
-            reason = "有合格款但归属存疑（标题还能归到别的小类），需人工确认"
+            ev = _evidence(r)
+            bits = []
+            if ev["ambiguous"]:
+                bits.append(f"款式堆词 {ev['ambiguous']} 款")
+            if ev["generic_only"]:
+                bits.append(f"仅通用词命中 {ev['generic_only']} 款")
+            reason = ("有合格款但没有定性证据（" + ("、".join(bits) or "归属不明")
+                      + "），需人工确认")
         board.append({
             "major": major, "sub": sub, "level": lv,
             "tag": (r or {}).get("_tag", ""),

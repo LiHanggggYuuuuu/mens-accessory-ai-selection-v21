@@ -107,12 +107,8 @@ class _Rules:
         self.rules = sorted(rules, key=lambda kv: -len(kv[0]))
         self._order = {kw: i for i, (kw, _sid) in enumerate(self.rules)}
 
-    def matches(self, text: str) -> list[str]:
-        """标题命中的全部小类（按匹配优先级排序，去重保序）。
-
-        用途是**暴露歧义**而不改判定：义乌购标题常把多种款式堆在一起
-        （「贝雷帽…鸭舌帽」），只报一个类会让覆盖统计出现假达标。
-        """
+    def pairs(self, text: str) -> list[tuple[str, str]]:
+        """标题命中的 (关键词, 小类)，按匹配优先级排序。"""
         raw = str(text or "")
         if not raw.strip() or is_apparel(raw):
             return []
@@ -124,11 +120,18 @@ class _Rules:
             if kw == "口罩" and _GUARD.search(raw):
                 continue
             hits.append((kw, sid))
-        # 排序：具体词优先于通用词 → 词更长 → 出现更靠前 → 规则顺序
         hits.sort(key=lambda kv: (_is_generic(kv[0]), -len(kv[0]), low.find(kv[0]),
                                   self._order.get(kv[0], 999)))
+        return hits
+
+    def matches(self, text: str) -> list[str]:
+        """标题命中的全部小类（按匹配优先级排序，去重保序）。
+
+        用途是**暴露歧义**而不改判定：义乌购标题常把多种款式堆在一起
+        （「贝雷帽…鸭舌帽」），只报一个类会让覆盖统计出现假达标。
+        """
         out = []
-        for _kw, sid in hits:
+        for _kw, sid in self.pairs(text):
             if sid not in out:
                 out.append(sid)
         return out
@@ -175,3 +178,46 @@ def matched_subcategories(text: str, rules: _Rules | None = None) -> list[str]:
     一个标题命中 ≥2 个小类时，把它当某个类的「达标证据」是不稳的。
     """
     return (rules or _DEFAULT).matches(text)
+
+
+def matched_specific_subcategories(text: str, rules: _Rules | None = None) -> list[str]:
+    """只算**具体款式词**命中的小类（通用词「帽子/hat/cap」不计）。
+
+    判定歧义必须用它：否则「渔夫帽 大檐 帽子」会因为「帽子→棒球帽」被算成
+    同时属于两个小类，把整个帽类都误标成归属存疑。
+    """
+    out: list[str] = []
+    for kw, sid in (rules or _DEFAULT).pairs(text):
+        if _is_generic(kw):
+            continue
+        if sid not in out:
+            out.append(sid)
+    return out
+
+
+# 证据强度：只有「具体款式词且没有第二个具体款式词」才算硬证据
+EV_SOLID = "SOLID"                # 具体词命中，且没有别的小类具体词
+EV_AMBIGUOUS = "AMBIGUOUS"        # 同时命中 ≥2 个小类的具体词（如「贝雷帽 鸭舌帽」）
+EV_GENERIC_ONLY = "GENERIC_ONLY"  # 只靠通用词命中（如「帽子」→ 棒球帽），不足以定性
+EV_NO_MATCH = "NO_MATCH"
+
+
+def evidence_quality(title: str, sub: str, rules: _Rules | None = None) -> str:
+    """判断某标题能否作为某个小类的**硬证据**。
+
+    实测动机（2026-10-20）：
+    - 棒球帽唯一「合格」款标题是「画家帽…鸭舌帽…贝雷帽」→ 其实是贝雷帽（AMBIGUOUS）；
+    - 一串「帽子男帽子学生军训帽」只靠通用词「帽子」归进棒球帽（GENERIC_ONLY）；
+    - 反过来「渔夫帽…帽子」里的「帽子」不该让它变成歧义（通用词不算竞争类）。
+    """
+    pairs = (rules or _DEFAULT).pairs(title)
+    if not pairs:
+        return EV_NO_MATCH
+    specific = [(kw, sid) for kw, sid in pairs if not _is_generic(kw)]
+    sids: list[str] = []
+    for _kw, sid in specific:
+        if sid not in sids:
+            sids.append(sid)
+    if sub not in sids:
+        return EV_GENERIC_ONLY if any(sid == sub for _kw, sid in pairs) else EV_NO_MATCH
+    return EV_SOLID if len(sids) == 1 else EV_AMBIGUOUS

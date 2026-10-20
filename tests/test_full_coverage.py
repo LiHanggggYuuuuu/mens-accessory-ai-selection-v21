@@ -50,20 +50,31 @@ class Test状态判定(unittest.TestCase):
         return {"funnel": base, "products": []}
 
     def test_有合格就是A级(self):
-        st, reason = FC.classify_sub_result(self._res(selected=2, visual_in_budget=5), {})
+        st, reason = FC.classify_sub_result(
+            self._res(selected=2, visual_in_budget=5), {},
+            evidence={"solid": 2, "ambiguous": 0, "generic_only": 0})
         self.assertEqual(st, FC.ST_OK)
         self.assertIn("合格 2", reason)
 
-    def test_合格款全归属存疑只能算A减(self):
+    def test_合格款全是款式堆词只能算A减(self):
         """实测教训：棒球帽唯一合格款标题是「画家帽…贝雷帽」，不能据此宣布达标。"""
         st, reason = FC.classify_sub_result(
-            self._res(selected=1, visual_in_budget=5), {}, ambiguous_selected=1)
+            self._res(selected=1, visual_in_budget=5), {},
+            evidence={"solid": 0, "ambiguous": 1, "generic_only": 0})
         self.assertEqual(st, FC.ST_OK_AMB)
-        self.assertIn("归属", reason)
+        self.assertIn("堆词", reason)
+
+    def test_只靠通用词命中也是A减(self):
+        st, reason = FC.classify_sub_result(
+            self._res(selected=1, visual_in_budget=5), {},
+            evidence={"solid": 0, "ambiguous": 0, "generic_only": 1})
+        self.assertEqual(st, FC.ST_OK_AMB)
+        self.assertIn("通用词", reason)
 
     def test_有确定归属的合格款就仍是A级(self):
         st, _ = FC.classify_sub_result(
-            self._res(selected=2, visual_in_budget=5), {}, ambiguous_selected=1)
+            self._res(selected=2, visual_in_budget=5), {},
+            evidence={"solid": 1, "ambiguous": 1, "generic_only": 0})
         self.assertEqual(st, FC.ST_OK)
 
     def test_一件没评上不能算低分(self):
@@ -102,6 +113,24 @@ class Test歧义标注(unittest.TestCase):
 
     def test_空标题不算歧义(self):
         self.assertEqual(FC.ambiguous_count([{"title": ""}, {}]), 0)
+
+    def test_通用词不算竞争类(self):
+        """「渔夫帽…帽子」里的「帽子」不该让它变成歧义。"""
+        self.assertEqual(FC.ambiguous_count([{"title": "渔夫帽 大檐 帽子"}]), 0)
+
+    def test_证据强度分三档(self):
+        sel = [{"title": "渔夫帽男"},
+               {"title": "渔夫帽 贝雷帽 双面戴"},
+               {"title": "帽子男学生军训帽"}]
+        ev = FC.evidence_stats(sel, "渔夫帽")
+        self.assertEqual(ev["solid"], 1)
+        self.assertEqual(ev["ambiguous"], 1)      # 渔夫帽 + 贝雷帽 都具体
+        self.assertEqual(ev["generic_only"], 0)   # 「帽子」只归棒球帽，与渔夫帽无关
+
+    def test_只靠通用词命中单列(self):
+        ev = FC.evidence_stats([{"title": "帽子男学生军训帽"}], "棒球帽")
+        self.assertEqual(ev["generic_only"], 1)
+        self.assertEqual(ev["solid"], 0)
 
 
 class Test图片预热(unittest.TestCase):

@@ -27,27 +27,34 @@ CB = _load()
 
 
 def _row(sub, *, selected=0, pending=0, research=0, candidates=10, tag="t1",
-         visual_ok=3, pass12=0):
-    return {"_sub": sub, "_tag": tag, "status": "X", "reason": "r",
-            "candidates": candidates, "ambiguous": 0,
-            "funnel": {"selected": selected, "pending_availability": pending,
-                       "research_only": research, "visual_ok": visual_ok,
-                       "visual_pass_12": pass12, "detail_checked": 4}}
+         visual_ok=3, pass12=0, titles=None):
+    row = {"_sub": sub, "_tag": tag, "status": "X", "reason": "r",
+           "candidates": candidates, "ambiguous": 0,
+           "funnel": {"selected": selected, "pending_availability": pending,
+                      "research_only": research, "visual_ok": visual_ok,
+                      "visual_pass_12": pass12, "detail_checked": 4}}
+    if titles is None and selected:
+        titles = [f"{sub} 男"] * selected   # 默认给「具体款式词命中」的硬证据
+    if titles is not None:
+        row["selected"] = [{"title": t} for t in titles]
+    return row
 
 
 class Test分级(unittest.TestCase):
     def test_有合格才是达标(self):
-        self.assertEqual(CB.level_of(_row("a", selected=1)), CB.LV_DONE)
+        self.assertEqual(CB.level_of(_row("棒球帽", selected=1)), CB.LV_DONE)
 
-    def test_合格款全归属存疑不算达标(self):
-        row = _row("a", selected=1)
-        row["selected"] = [{"title": "美式复古遮阳帽 画家帽 鸭舌帽 贝雷帽"}]
+    def test_合格款全是堆词不算达标(self):
+        row = _row("棒球帽", selected=1,
+                   titles=["美式复古遮阳帽 画家帽 鸭舌帽 贝雷帽"])
         self.assertEqual(CB.level_of(row), CB.LV_B)
 
-    def test_老批次没存歧义字段时现算(self):
-        row = _row("a", selected=1)
-        row["selected"] = [{"title": "渔夫帽男"}]
-        self.assertNotIn("ambiguous_selected", row)
+    def test_只靠通用词命中不算达标(self):
+        row = _row("棒球帽", selected=1, titles=["帽子男学生军训帽"])
+        self.assertEqual(CB.level_of(row), CB.LV_B)
+
+    def test_具体款式词命中算达标(self):
+        row = _row("渔夫帽", selected=1, titles=["渔夫帽 大檐 帽子"])
         self.assertEqual(CB.level_of(row), CB.LV_DONE)
 
     def test_缺可售证据算备选(self):
@@ -65,15 +72,15 @@ class Test分级(unittest.TestCase):
 
 class Test多批次合并(unittest.TestCase):
     def test_取等级最高的一次(self):
-        rows = [_row("库中", tag="t1"), _row("库中", selected=2, tag="t2")]
+        rows = [_row("棒球帽", tag="t1"), _row("棒球帽", selected=2, tag="t2")]
         best = CB.best_by_sub(rows)
-        self.assertEqual(CB.level_of(best["库中"]), CB.LV_DONE)
-        self.assertEqual(best["库中"]["_tag"], "t2")
+        self.assertEqual(CB.level_of(best["棒球帽"]), CB.LV_DONE)
+        self.assertEqual(best["棒球帽"]["_tag"], "t2")
 
     def test_浅批次不会覆盖深批次(self):
-        rows = [_row("库中", selected=3, tag="t1"), _row("库中", visual_ok=1, tag="t2")]
+        rows = [_row("棒球帽", selected=3, tag="t1"), _row("棒球帽", visual_ok=1, tag="t2")]
         best = CB.best_by_sub(rows)
-        self.assertEqual(int(best["库中"]["funnel"]["selected"]), 3)
+        self.assertEqual(int(best["棒球帽"]["funnel"]["selected"]), 3)
 
 
 class Test看板输出(unittest.TestCase):

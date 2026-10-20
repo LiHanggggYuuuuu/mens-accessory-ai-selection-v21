@@ -166,18 +166,26 @@ def prewarm(cands: list, *, interval: float = 0.25, rounds: int = 2) -> dict:
 
 
 def ambiguous_count(products: list) -> int:
-    """标题命中 ≥2 个小类的件数（这类件不足以单独证明某类「有货」）。"""
+    """标题同时命中 ≥2 个**具体款式词**的件数（通用词不算竞争类）。"""
     n = 0
     for p in products or []:
-        if len(taxonomy.matched_subcategories(p.get("title") or "")) > 1:
+        if len(taxonomy.matched_specific_subcategories(p.get("title") or "")) > 1:
             n += 1
     return n
 
 
-def ambiguous_selected_count(selected: list) -> int:
-    """合格款里「标题还能归到别的小类」的件数（不算该类达标证据）。"""
-    return sum(1 for p in selected or []
-               if len(taxonomy.matched_subcategories(p.get("title") or "")) > 1)
+def evidence_stats(selected: list, sub: str) -> dict:
+    """合格款的证据强度分布：硬证据 / 歧义 / 只靠通用词。"""
+    stats = {"solid": 0, "ambiguous": 0, "generic_only": 0}
+    for p in selected or []:
+        q = taxonomy.evidence_quality(p.get("title") or "", sub)
+        if q == taxonomy.EV_SOLID:
+            stats["solid"] += 1
+        elif q == taxonomy.EV_AMBIGUOUS:
+            stats["ambiguous"] += 1
+        elif q == taxonomy.EV_GENERIC_ONLY:
+            stats["generic_only"] += 1
+    return stats
 
 
 def accumulate_used(rows: list) -> int:
@@ -195,21 +203,27 @@ def accumulate_used(rows: list) -> int:
     return total
 
 
-def classify_sub_result(res: dict, cfg: dict, ambiguous_selected: int = 0) -> tuple[str, str]:
+def classify_sub_result(res: dict, cfg: dict, evidence: dict | None = None) -> tuple[str, str]:
     """把一个 evaluate_sub 的结果归到一个状态，并给出人话原因。
 
-    `ambiguous_selected` 是「标题还能归到别的小类」的合格款数。
-    实测教训（2026-10-20 棒球帽）：唯一合格款标题是「画家帽…贝雷帽」，
-    按它宣布棒球帽达标会虚报覆盖，所以这类只能算 A-（有款但归属存疑）。
+    `evidence` 是合格款的证据强度分布（见 `evidence_stats`）。
+    实测教训（2026-10-20）：棒球帽唯一「合格」款标题是「画家帽…贝雷帽」，
+    只靠通用词「帽子」命中的件也不算定性证据 —— 按它们宣布达标就是虚报覆盖。
     """
     f = res["funnel"]
     rows = res["products"]
     if f["selected"] >= 1:
-        solid = f["selected"] - max(0, int(ambiguous_selected))
-        if solid >= 1:
-            return ST_OK, f"合格 {f['selected']} 款（归属确定 {solid} 款）"
-        return ST_OK_AMB, (f"合格 {f['selected']} 款，但标题都还能归到别的小类，"
-                           "归属需人工确认")
+        ev = evidence or {"solid": f["selected"], "ambiguous": 0, "generic_only": 0}
+        if ev.get("solid", 0) >= 1:
+            return ST_OK, (f"合格 {f['selected']} 款"
+                           f"（归属确定 {ev['solid']} 款）")
+        parts = []
+        if ev.get("ambiguous"):
+            parts.append(f"款式堆词 {ev['ambiguous']} 款")
+        if ev.get("generic_only"):
+            parts.append(f"仅通用词命中 {ev['generic_only']} 款")
+        return ST_OK_AMB, (f"合格 {f['selected']} 款但都不是定性证据（"
+                           + "、".join(parts) + "），需人工确认归属")
     if f["visual_in_budget"] == 0:
         return ST_NO_VISUAL, "所有候选都未进入视觉额度或图片下载失败"
     if f["pending_availability"] >= 1:
@@ -251,14 +265,14 @@ def run_one(sub: str, major: str, *, source: str, per_sub: int, budget_left: int
                              visual_budget_left=budget_left)
     res["funnel"]["raw_unique"] = raw_unique
     used = res["funnel"]["visual_in_budget"]
-    amb_sel = ambiguous_selected_count(res["selected"])
-    status, reason = classify_sub_result(res, cfg, ambiguous_selected=amb_sel)
+    ev = evidence_stats(res["selected"], sub)
+    status, reason = classify_sub_result(res, cfg, evidence=ev)
     return {"sub": sub, "major": major, "source": source, "status": status,
             "reason": reason, "funnel": res["funnel"], "selected": res["selected"],
             "products": res["products"], "queries": queries, "candidates": raw_unique,
             "visual_used": used, "prewarm": warm,
             "ambiguous": ambiguous_count(res["products"]),
-            "ambiguous_selected": amb_sel,
+            "evidence": ev,
             "elapsed": round(time.time() - t0, 1)}
 
 
@@ -302,13 +316,14 @@ def reclassify(tag: str, cfg: dict) -> list[dict]:
             funnel.setdefault(k, 0)
         products = row.get("products") or []
         selected = row.get("selected") or []
-        amb_sel = ambiguous_selected_count(selected)
+        ev = evidence_stats(selected, row.get("sub") or os.path.splitext(
+            os.path.basename(path))[0])
         row["funnel"] = funnel
         row["ambiguous"] = ambiguous_count(products)
-        row["ambiguous_selected"] = amb_sel
+        row["evidence"] = ev
         row["status"], row["reason"] = classify_sub_result(
             {"funnel": funnel, "selected": selected, "products": products},
-            cfg, ambiguous_selected=amb_sel)
+            cfg, evidence=ev)
         with open(path, "w", encoding="utf-8") as f:
             json.dump(row, f, ensure_ascii=False, indent=2)
         rows.append(row)
@@ -373,8 +388,15 @@ def render_report(rows: list[dict], meta: dict) -> str:
             for p in r["selected"]:
                 price = (f"¥{p['price_low']}" if p.get("price_high") in (None, p.get("price_low"))
                          else f"¥{p['price_low']}–{p['price_high']}")
-                hits = taxonomy.matched_subcategories(p.get("title") or "")
-                belong = "确定" if len(hits) <= 1 else f"⚠️ 也像{'/'.join(hits[1:])}"
+                q = taxonomy.evidence_quality(p.get("title") or "", r["sub"])
+                if q == taxonomy.EV_SOLID:
+                    belong = "确定"
+                elif q == taxonomy.EV_AMBIGUOUS:
+                    others = [s for s in taxonomy.matched_specific_subcategories(
+                        p.get("title") or "") if s != r["sub"]]
+                    belong = f"⚠️ 也像{'/'.join(others) or '别类'}"
+                else:
+                    belong = "⚠️ 仅通用词命中"
                 L.append(f"| {r['sub']} | {p['visual_score']:.0f} | {price} | "
                          f"{p['start_num'] or '—'} | {p.get('availability_tier') or '—'} | "
                          f"{p['title'][:40]} | [详情]({p['product_url']}) | {belong} |")
