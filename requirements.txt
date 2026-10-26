@@ -1,0 +1,25 @@
+# 运行时依赖（2026-10-26 补：此前项目里没有任何文件声明这件事）
+#
+# 本项目的**业务逻辑、判定与全部测试只用 Python 标准库**
+# （sqlite3 / json / subprocess / argparse / hashlib …）。
+# 下面这一行是唯一的外部依赖。
+#
+# 为什么必须有：
+#   义乌购通道（v2/yiwugo.py、category_discover.py、skills/union-search）
+#   用 requests 会话发送带 x-csrf-token 的请求。缺它不是「降级运行」，
+#   而是直接抛
+#       [NETWORK_ERROR] 需要 requests 库
+#   —— 整条采集通道不可用。
+#
+#   2026-10-26 实测：换一个没装 requests 的解释器（WorkBuddy 自带 3.13.12），
+#   义乌购搜索立刻 ERR；换装过 requests 的解释器（3.13.9 / requests 2.32.5）
+#   同一句调用返回 STATUS OK。也就是说这条通道能不能跑，
+#   取决于**你在哪个解释器里启动它**，而此前无任何声明。
+#
+# 安装：
+#   pip install -r requirements.txt
+#
+# 自检（不联网、不写库）：
+#   python -c "import requests; print(requests.__version__)"
+
+requests>=2.31.0

@@ -136,7 +136,10 @@ def new_session():
     try:
         import requests
     except ImportError as exc:  # pragma: no cover - 环境相关
-        raise YiwugoError(ERR_NETWORK, "需要 requests 库（pip install requests）") from exc
+        raise YiwugoError(
+            ERR_NETWORK,
+            "需要 requests 库：pip install -r requirements.txt"
+            "（本项目唯一外部依赖，义乌购通道靠它发请求）") from exc
     session = requests.Session()
     session.headers.update(HEADERS)
     return session

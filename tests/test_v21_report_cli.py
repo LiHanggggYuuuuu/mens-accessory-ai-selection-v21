@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -251,10 +252,64 @@ class T09OfflineReport(unittest.TestCase):
 
 
 class T09Cli(unittest.TestCase):
+    """子进程用例：**一律**给 ``--db-path`` 指临时库，不落主库。
+
+    背景（2026-10-26 核查）：``report-v21`` 不给 ``--db-path`` 时
+    ``Store(None)`` 落到 ``data/selection.db``，每跑一次就写一条快照。
+    实测主库 ``v2_report_snapshots`` 已积了 **32 条同一个 ``NO_SUCH_BATCH_X``**
+    （时间从 10-19 15:19 串到 10-25 19:10）—— 全是测试写的，不是业务数据。
+    """
+
+    LIVE_DB = os.path.join(BASE, "data", "selection.db")
+
+    def setUp(self):
+        self._tmp = tempfile.mkdtemp(prefix="t09cli_")
+        self._live_before = self._live_snapshot_count()
+
+    def tearDown(self):
+        shutil.rmtree(self._tmp, ignore_errors=True)
+        # 守卫：本类任何用例把 --db-path 删掉，这里就会变红
+        self.assertEqual(
+            self._live_snapshot_count(), self._live_before,
+            "测试写了主库 v2_report_snapshots —— 子进程缺 --db-path？")
+
+    @staticmethod
+    def _live_snapshot_count() -> int:
+        """主库 ``v2_report_snapshots`` 行数（只读）；读不到返回 -1。"""
+        if not os.path.isfile(T09Cli.LIVE_DB):
+            return -1
+        conn = sqlite3.connect(f"file:{T09Cli.LIVE_DB}?mode=ro", uri=True)
+        try:
+            row = conn.execute("SELECT COUNT(*) FROM v2_report_snapshots").fetchone()
+        except sqlite3.Error:
+            return -1
+        finally:
+            conn.close()
+        return int(row[0] or 0)
+
+    def test_子进程调用必须显式指定库(self):
+        """静态守卫：本文件里执行 ``main.py`` 的子进程调用必须带 ``--db-path``。
+
+        与 ``tearDown`` 的分工：tearDown 抓「已经写进去了」，这里抓「新写的用例
+        又忘了传」，不必等到污染发生。
+        """
+        with open(os.path.abspath(__file__), encoding="utf-8") as fh:
+            src = fh.read()
+        calls = re.findall(r"subprocess\.run\(\s*\[(.*?)\]", src, re.S)
+        business = [c for c in calls if "main.py" in c and "--help" not in c]
+        self.assertGreaterEqual(
+            len(business), 2, f"没解析到子进程调用，守卫本身可能失效：{calls!r}")
+        for call in business:
+            self.assertIn("--db-path", call,
+                          f"子进程调用缺 --db-path，会写主库：{call[:160]!r}")
+
     def test_AC25_JSON模式失败仍是合法JSON且不含密钥(self):
         out = subprocess.run(
             [sys.executable, "main.py", "report-v21", "--batch-id", "NO_SUCH_BATCH_X",
-             "--json"], cwd=BASE, capture_output=True, text=True)
+             "--json",
+             "--db-path", os.path.join(self._tmp, "isolated.db"),
+             "--batches-root", os.path.join(self._tmp, "batches")],
+            cwd=BASE, capture_output=True, text=True)
         # 数据缺失不一定失败；但无论成功失败，stdout 都必须是合法 JSON
         try:
             payload = json.loads(out.stdout.strip() or "null")
@@ -298,8 +353,11 @@ class T09Cli(unittest.TestCase):
             fx.cleanup()
 
     def test_reassess_dryrun不写库(self):
+        # reassess-v21 没有 --batches-root 参数，只能隔离库；父批次不存在时
+        # 在写批次目录之前就以 rc=1 退出（下面断言的就是这一点）。
         out = subprocess.run([sys.executable, "main.py", "reassess-v21",
-                              "--parent", "NO_SUCH_BATCH"],
+                              "--parent", "NO_SUCH_BATCH",
+                              "--db-path", os.path.join(self._tmp, "isolated.db")],
                              cwd=BASE, capture_output=True, text=True)
         self.assertEqual(out.returncode, 1, "父批次不存在应返回 1，而不是假装成功")
 
