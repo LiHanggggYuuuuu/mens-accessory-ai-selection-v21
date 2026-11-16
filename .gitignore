@@ -44,3 +44,24 @@ __pycache__/
 !/docs/V2.1_Skill契约.md
 !/docs/正式版启动与恢复_20261021.md
 !/docs/代码审查清单.md
+
+/.venv/
+/.pnpm-store/
+!/frontend/
+/frontend/node_modules/
+/frontend/dist/
+/.superpowers/
+*.log
+!/docs/superpowers/
+!/docs/web/
+
+# Credentials and local browser sessions stay on the machine.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+cookies*.json
+*storage-state*.json
+auth.json
+.pytest_cache/

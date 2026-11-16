@@ -210,14 +210,14 @@ class TestMtopProbeClassify(unittest.TestCase):
     def test_FAIL返回_不做结构分类(self):
         from runpy import run_path
         mod = run_path(os.path.join(os.path.dirname(os.path.dirname(
-            os.path.abspath(__file__))), ".run_tmp", "mtop_probe.py"))
+            os.path.abspath(__file__))), "scripts", "mtop_probe.py"))
         out = mod["classify_response"]({"ret": ["FAIL_SYS_TOKEN_EXPIRED"]}, "123")
         self.assertEqual(out["verdict"], "ERROR")
 
     def test_退化结构_归UNKNOWN不推断下架(self):
         from runpy import run_path
         mod = run_path(os.path.join(os.path.dirname(os.path.dirname(
-            os.path.abspath(__file__))), ".run_tmp", "mtop_probe.py"))
+            os.path.abspath(__file__))), "scripts", "mtop_probe.py"))
         r = {"ret": ["SUCCESS"],
              "data": {"apiStack": [{"value": json.dumps({"price": {"priceText": "9.9"}})}]}}
         out = mod["classify_response"](r, "123")
@@ -226,7 +226,7 @@ class TestMtopProbeClassify(unittest.TestCase):
     def test_身份不符_报MISMATCH(self):
         from runpy import run_path
         mod = run_path(os.path.join(os.path.dirname(os.path.dirname(
-            os.path.abspath(__file__))), ".run_tmp", "mtop_probe.py"))
+            os.path.abspath(__file__))), "scripts", "mtop_probe.py"))
         r = {"ret": ["SUCCESS"],
              "data": {"item": {"itemId": "999", "title": "别的商品"},
                       "skuBase": {"skus": []}, "skuCore": {"sku2info": {}}}}
@@ -236,7 +236,7 @@ class TestMtopProbeClassify(unittest.TestCase):
     def test_完整栈_gate_state仍为REQUIRES_REVIEW(self):
         from runpy import run_path
         mod = run_path(os.path.join(os.path.dirname(os.path.dirname(
-            os.path.abspath(__file__))), ".run_tmp", "mtop_probe.py"))
+            os.path.abspath(__file__))), "scripts", "mtop_probe.py"))
         r = {"ret": ["SUCCESS"],
              "data": {"item": {"itemId": "123", "title": "x"},
                       "skuBase": {"skus": []}, "skuCore": {"sku2info": {}}}}

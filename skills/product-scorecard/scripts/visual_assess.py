@@ -221,11 +221,11 @@ def clamp_int(v, lo=0, hi=8):
         return 0
 
 
-def assess_one(product: dict, *, cache_dir: str | None = None) -> dict:
+def assess_one(product: dict, *, cache_dir: str | None = None, question: str | None = None) -> dict:
     """评估单个商品，返回视觉评估结果（失败返回 missing 标注）"""
     name = product.get("product_name", "未知商品")
     url = product.get("image_url")
-    base = {"product_name": name}
+    base = {"product_name": name, "model_invoked": False}
 
     if not url:
         base["status"] = "missing"
@@ -248,8 +248,8 @@ def assess_one(product: dict, *, cache_dir: str | None = None) -> dict:
     last_err = ""
     for attempt in range(2):
         try:
-            cmd = [sys.executable, VISION_SCRIPT, url, "--question", QUESTION,
-                   "--max-chars", "300"]
+            cmd = [sys.executable, VISION_SCRIPT, url, "--question", question or QUESTION,
+                   "--max-chars", "600" if question else "300"]
             if VISION_MODEL:
                 cmd += ["--model", VISION_MODEL]
             if VISION_BASE_URL:
@@ -258,8 +258,10 @@ def assess_one(product: dict, *, cache_dir: str | None = None) -> dict:
                 cmd,
                 capture_output=True, text=True, encoding="utf-8", timeout=150,
             )
+            base["model_invoked"] = True
             break
         except subprocess.TimeoutExpired:
+            base["model_invoked"] = True
             last_err = "视觉调用超时"
         except Exception as exc:  # noqa: BLE001
             last_err = f"视觉调用异常: {exc}"
@@ -284,12 +286,19 @@ def assess_one(product: dict, *, cache_dir: str | None = None) -> dict:
     has_size = bool(parsed.get("has_size_param"))
     size_score = 4 if has_size else 0
     visual_score = clamp_int(design + texture + size_score, 0, 20)
+    if question is not None:
+        from backend.quality import quality_score
+        try:
+            visual_score = quality_score(parsed)
+        except ValueError:
+            return {**base,"status":"missing","reason":"视觉返回无法解析：新评分字段缺失或越界"}
+        size_score = 0
     style_tag = parsed.get("style_tag", "其他")
     if style_tag not in STYLE_WHITELIST:
         style_tag = "其他"   # Nit3：白名单外归"其他"
 
     return {
-        "product_name": name,
+        **base,
         "status": "ok",
         "visual_score": visual_score,
         "design_score": design,
@@ -297,6 +306,10 @@ def assess_one(product: dict, *, cache_dir: str | None = None) -> dict:
         "size_score": size_score,
         "has_size_param": has_size,
         "style_tag": style_tag,
+        "style_match": parsed.get("style_match"),
+        "reason": str(parsed.get("reason") or "")[:300],
+        "accessory_scope": parsed.get("accessory_scope") if parsed.get("accessory_scope") in ("yes","no","uncertain") else "uncertain",
+        "suggested_category": str(parsed.get("suggested_category") or "")[:50],
     }
 
 
